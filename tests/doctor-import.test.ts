@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { loadConfig } from "../src/config.ts";
 import { ensureDaemon, stopDaemon } from "../src/daemon-client.ts";
 import { normalizeHookEvent } from "../src/events.ts";
 import { publishInboxEvent } from "../src/inbox.ts";
+import { segmentedRawLogState } from "../src/raw-log.ts";
 import { createStorage } from "../src/storage.ts";
 import { assertCliOk, runCli, runMcp, tempHome } from "./helpers.ts";
 
@@ -83,6 +85,103 @@ test("doctor reports actionable recommendations for an unwired empty install", (
   assert.equal(report.adapter_status.codex.configured, false);
   assert.equal(report.recommendations.some((text: string) => text.includes("Install the Agent LCM plugin")), true);
   assert.equal(report.recommendations.some((text: string) => text.includes("import --all")), true);
+});
+
+test("doctor reports a durable event missing from SQLite after maintenance", (t) => {
+  const home = tempHome("agent-lcm-stale-doctor-");
+  const codexHome = tempHome("agent-lcm-stale-codex-");
+  const config = loadConfig({ home });
+  const env = { AGENT_LCM_HOME: home, CODEX_HOME: codexHome, HOME: codexHome, USERPROFILE: codexHome };
+  const options = { env, keepDaemon: true };
+  const seedPath = writeCodexSessionFixture();
+  t.after(async () => {
+    await stopDaemon(config);
+    for (const directory of [home, codexHome, seedPath]) {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  fs.writeFileSync(path.join(codexHome, "config.toml"), [
+    '[plugins."agent-lcm@agent-lcm"]',
+    "enabled = true",
+    '[mcp_servers."agent-lcm"]',
+    'command = "agent-lcm"',
+    "",
+  ].join("\n"));
+  fs.writeFileSync(path.join(codexHome, "hooks.json"), JSON.stringify({
+    hooks: { Stop: [{ hooks: [{ type: "command", command: "agent-lcm hook Stop" }] }] },
+  }));
+
+  const seed = runCli(["import-codex-sessions", "--from", seedPath, "--json"], options);
+  assertCliOk(seed);
+  const seedCount = JSON.parse(seed.stdout).events_imported;
+  assert.ok(seedCount > 0);
+
+  const source = path.join(codexHome, "durable-gap.jsonl");
+  fs.writeFileSync(source, JSON.stringify({
+    timestamp: "2026-08-06T12:01:00.000Z",
+    type: "event_msg",
+    payload: { type: "user_message", message: "durable raw recall evidence" },
+  }) + "\n");
+  const importGap = ["import-codex-sessions", "--from", source, "--json"];
+  const db = new DatabaseSync(config.indexPath, { timeout: 5_000 });
+  try {
+    db.exec(`
+      CREATE TRIGGER reject_test_event BEFORE INSERT ON events
+      BEGIN
+        SELECT RAISE(ABORT, 'forced test index failure');
+      END;
+    `);
+    const failed = runCli(importGap, options);
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr, /forced test index failure/u);
+    assert.match(fs.readFileSync(config.rawLogPath, "utf8"), /durable raw recall evidence/u);
+    db.exec("DROP TRIGGER reject_test_event");
+  } finally {
+    db.close();
+  }
+
+  const maintain = runCli(["maintain", "--once", "--json"], options);
+  assertCliOk(maintain);
+  assert.deepEqual(JSON.parse(maintain.stdout).errors, []);
+
+  const doctor = () => {
+    const result = runCli(["doctor", "--codex-home", codexHome, "--json"], options);
+    assertCliOk(result);
+    const report = JSON.parse(result.stdout);
+    return {
+      status: report.status,
+      synchronized: report.health.index_synchronized,
+      eventCount: report.health.event_count,
+      storageStatus: report.checks.find((check: { id: string }) => check.id === "storage-index")?.status,
+      freshness: report.checks.find((check: { id: string }) => check.id === "index-freshness")?.status,
+    };
+  };
+  const stale = doctor();
+  const legacyDatabase = new DatabaseSync(config.indexPath, { timeout: 5_000 });
+  try {
+    legacyDatabase.prepare("INSERT OR REPLACE INTO index_metadata (key, value) VALUES (?, ?)").run(
+      "raw_log_index_state_v1", JSON.stringify(segmentedRawLogState(config)),
+    );
+  } finally {
+    legacyDatabase.close();
+  }
+  const retry = runCli(importGap, options);
+  assertCliOk(retry);
+  const retryReport = JSON.parse(retry.stdout);
+  const repaired = doctor();
+
+  const copies = fs.readFileSync(config.rawLogPath, "utf8").match(/durable raw recall evidence/gu)?.length;
+  assert.deepEqual({
+    stale, repaired, copies,
+    imported: retryReport.events_imported,
+    duplicates: retryReport.events_skipped_duplicate,
+  }, {
+    stale: { status: "warn", synchronized: false, eventCount: seedCount, storageStatus: "ok", freshness: "warn" },
+    repaired: { status: "ok", synchronized: true, eventCount: seedCount + 1, storageStatus: "ok", freshness: "ok" },
+    copies: 1,
+    imported: 0,
+    duplicates: 1,
+  });
 });
 
 test("import-codex-sessions dry-run counts importable records without writing storage", () => {

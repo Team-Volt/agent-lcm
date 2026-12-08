@@ -8,7 +8,7 @@ import test from "node:test";
 import { parse } from "jsonc-parser";
 import type { ParseError } from "jsonc-parser";
 
-import { assertCliOk, clearDerivedSummaries, readJsonl, runCli, tempHome } from "./helpers.ts";
+import { assertCliOk, clearDerivedSummaries, readJsonl, runCli, runMcp, tempHome } from "./helpers.ts";
 import { normalizeHookEvent } from "../src/events.ts";
 import { createStorage } from "../src/storage.ts";
 
@@ -744,6 +744,7 @@ test("SubagentStop imports its child transcript through the shared daemon", (t) 
   t.after(() => { runCli(["daemon", "stop"], { env: { AGENT_LCM_HOME: home } }); });
   const parentId = "019f482f-65a8-7a31-a79c-2cecf2e87c3e";
   const childId = "019f482f-c8cd-7b60-ac99-a302e7fdb5bf";
+  const marker = "child_tool_result_tail";
   const transcript = path.join(
     tempHome("codex-subagent-rollout-"),
     `rollout-2026-07-09T14-41-58-${childId}.jsonl`,
@@ -764,6 +765,15 @@ test("SubagentStop imports its child transcript through the shared daemon", (t) 
     { timestamp: "2026-07-09T18:41:58.000Z", type: "session_meta", payload: { id: childId, session_id: parentId, cwd: "/tmp/subagent-capture" } },
     { timestamp: "2026-07-09T18:41:59.000Z", type: "event_msg", payload: { type: "user_message", message: "child_prompt_needle" } },
     { timestamp: "2026-07-09T18:42:00.000Z", type: "event_msg", payload: { type: "agent_message", message: "child_result_needle" } },
+    {
+      timestamp: "2026-07-09T18:42:01.000Z",
+      type: "response_item",
+      payload: {
+        type: "function_call_output",
+        call_id: "child-tool-call",
+        output: `${"synthetic child tool output ".repeat(4_000)}${marker} token=synthetic-child-credential`,
+      },
+    },
   ];
   fs.writeFileSync(transcript, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
 
@@ -795,6 +805,23 @@ test("SubagentStop imports its child transcript through the shared daemon", (t) 
   assert.equal(events.some((event) => event.session_id === `codex:${childId}` && JSON.stringify(event.payload).includes("child_prompt_needle")), true);
   assert.equal(events.some((event) => event.session_id === `codex:${childId}` && JSON.stringify(event.payload).includes("child_result_needle")), true);
   assert.doesNotMatch(JSON.stringify(events), /inherited_parent_needle/u);
+  const [response] = runMcp([{
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "lcm_grep", arguments: { query: marker, contentScope: "overflow" } },
+  }], { AGENT_LCM_HOME: home });
+  const matches = response.result.structuredContent.overflow_matches;
+  assert.equal(matches.length, 1, "the child tool-result tail should be searchable after hook capture");
+  assert.equal(matches[0].session_id, `codex:${childId}`);
+  assert.match(matches[0].snippet, /child_tool_result_tail token=\[REDACTED:secret\]/u);
+
+  const retry = runCli(["import", "--harness", "codex", transcript, "--json"], {
+    env: { AGENT_LCM_HOME: home },
+  });
+  assertCliOk(retry);
+  assert.equal(JSON.parse(retry.stdout).events_imported, 0);
+  assert.equal(JSON.parse(retry.stdout).events_skipped_duplicate, 4);
 });
 
 test("SubagentStop reports a missing child transcript after preserving its parent event", (t) => {
@@ -1023,18 +1050,27 @@ test("post-compaction recovery stays pending until lcm_pack_context completes", 
   assert.equal(stopped.stdout, "");
 });
 
-test("failed lcm_pack_context keeps post-compaction recovery pending", () => {
+test("failed lcm_pack_context keeps recovery pending without blocking a continued Stop", (t) => {
   const home = tempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const env = { AGENT_LCM_HOME: home };
+  const session = { session_id: "failed-pack-session", cwd: "/tmp/failed-pack" };
+  const turn = { ...session, turn_id: "turn-1" };
   assertCliOk(runCli(["hook", "PostCompact"], {
-    input: JSON.stringify({ session_id: "failed-pack-session", cwd: "/tmp/failed-pack", trigger: "manual" }),
+    input: JSON.stringify({ ...turn, trigger: "auto" }),
     env,
   }));
 
+  const stopped = runCli(["hook", "Stop"], {
+    input: JSON.stringify({ ...turn, stop_hook_active: false }),
+    env,
+  });
+  assertCliOk(stopped);
+  assert.equal(JSON.parse(stopped.stdout).decision, "block");
+
   const failed = runCli(["hook", "PostToolUse"], {
     input: JSON.stringify({
-      session_id: "failed-pack-session",
-      cwd: "/tmp/failed-pack",
+      ...turn,
       tool_name: "mcp__agent_lcm__lcm_pack_context",
       tool_response: {
         isError: true,
@@ -1044,15 +1080,42 @@ test("failed lcm_pack_context keeps post-compaction recovery pending", () => {
     }),
     env,
   });
-  const stopped = runCli(["hook", "Stop"], {
-    input: JSON.stringify({ session_id: "failed-pack-session", cwd: "/tmp/failed-pack" }),
+  assertCliOk(failed);
+  assert.match(failed.stdout, /lcm_pack_context/u);
+
+  const malformed = runCli(["hook", "Stop"], {
+    input: JSON.stringify({ ...turn, stop_hook_active: "true" }),
     env,
   });
+  assertCliOk(malformed);
+  assert.equal(JSON.parse(malformed.stdout).decision, "block");
 
-  assertCliOk(failed);
-  assertCliOk(stopped);
-  assert.match(failed.stdout, /lcm_pack_context/u);
-  assert.equal(JSON.parse(stopped.stdout).decision, "block");
+  const continuation = runCli(["hook", "Stop"], {
+    input: JSON.stringify({ ...turn, stop_hook_active: true }),
+    env,
+  });
+  assertCliOk(continuation);
+  assert.equal(continuation.stdout, "");
+
+  const resumed = runCli(["hook", "SessionStart"], {
+    input: JSON.stringify({ ...session, source: "resume" }),
+    env,
+  });
+  assertCliOk(resumed);
+  const resumeOutput: unknown = JSON.parse(resumed.stdout);
+  assertHookAdditionalContextOutput(resumeOutput);
+  assert.equal(resumeOutput.hookSpecificOutput.hookEventName, "SessionStart");
+  assert.match(resumeOutput.hookSpecificOutput.additionalContext, /lcm_pack_context/u);
+
+  const prompt = runCli(["hook", "UserPromptSubmit"], {
+    input: JSON.stringify({ ...session, turn_id: "turn-2", prompt: "Continue" }),
+    env,
+  });
+  assertCliOk(prompt);
+  const promptOutput: unknown = JSON.parse(prompt.stdout);
+  assertHookAdditionalContextOutput(promptOutput);
+  assert.equal(promptOutput.hookSpecificOutput.hookEventName, "UserPromptSubmit");
+  assert.match(promptOutput.hookSpecificOutput.additionalContext, /lcm_pack_context/u);
 });
 
 test("malformed lcm_pack_context error flag keeps recovery pending", () => {

@@ -4,12 +4,13 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
+import { readCodexSessions } from "../src/codex-import.ts";
 import { loadConfig } from "../src/config.ts";
 import { ensureDaemon, stopDaemon } from "../src/daemon-client.ts";
 import { normalizeHookEvent } from "../src/events.ts";
 import { importSessions, type ImportOptions, type ImportProgress } from "../src/import.ts";
 import { publishInboxEvent } from "../src/inbox.ts";
-import { assertCliOk, readJsonl, runCli, tempHome } from "./helpers.ts";
+import { assertCliOk, readJsonl, runCli, runMcp, tempHome } from "./helpers.ts";
 
 const fixtures = (name: string) => path.resolve("tests/fixtures", name);
 
@@ -326,6 +327,147 @@ test("CLI requires exactly one import selector", () => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /exactly one/u);
 });
+
+test("imports searchable sanitized tool-result overflow through the CLI", async (t) => {
+  for (const harness of ["codex", "claude", "copilot", "vscode", "kiro"] as const) {
+    await t.test(harness, (t) => {
+      const directory = tempHome("agent-lcm-tool-overflow-");
+      t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+      const home = path.join(directory, "lcm");
+      fs.mkdirSync(home);
+      const env = { AGENT_LCM_HOME: home };
+      const marker = "searchableimporttailbeacon";
+      const secret = "synthetic-credential-for-import-test";
+      const toolResult = `${"synthetic tool output ".repeat(harness === "kiro" ? 220_000 : 30_000)}${marker} token=${secret}`;
+      const source = writeToolResultFixture(directory, harness, toolResult);
+      const original = fs.readFileSync(source, "utf8");
+      const args = ["import", "--harness", harness, source, "--json"];
+      const dryRun = runCli([...args, "--dry-run"], { env });
+      assertCliOk(dryRun);
+      assert.equal(JSON.parse(dryRun.stdout).sessions_imported, 1);
+      assert.deepEqual(fs.readdirSync(home), []);
+
+      const first = runCli(args, { env });
+      assertCliOk(first);
+      const report = JSON.parse(first.stdout);
+      assert.deepEqual(report.failures, []);
+      assert.equal(report.events_imported, harness === "codex" ? 2 : 1);
+      const [match, ...remaining] = searchImportedOverflow(marker, env);
+      assert.ok(match, "the tail of the imported tool result should be searchable");
+      assert.deepEqual(remaining, []);
+      assert.equal(match.harness, harness);
+      assert.equal(match.session_id, `${harness}:tool-overflow`);
+      assert.match(match.snippet, /searchableimporttailbeacon token=\[REDACTED:secret\]/u);
+      assert.doesNotMatch(match.snippet, /synthetic-credential-for-import-test/u);
+      assert.equal(fs.readFileSync(source, "utf8"), original);
+
+      if (harness === "codex") {
+        const overflowDir = path.join(home, "overflow");
+        const files = fs.readdirSync(overflowDir);
+        assert.equal(files.length, 1);
+        const overflowFile = path.join(overflowDir, files[0]);
+        const blob = fs.readFileSync(overflowFile);
+        assert.equal(blob.includes(secret), false);
+        fs.writeFileSync(overflowFile, Buffer.alloc(blob.length, "x"));
+        assert.deepEqual(searchImportedOverflow(marker, env), []);
+        const retry = runCli(args, { env });
+        assertCliOk(retry);
+        assert.equal(JSON.parse(retry.stdout).events_imported, 0);
+        assert.equal(JSON.parse(retry.stdout).events_skipped_duplicate, report.events_imported);
+        assert.deepEqual(fs.readdirSync(overflowDir), files);
+        assert.deepEqual(searchImportedOverflow(marker, env), [match]);
+      }
+    });
+  }
+});
+
+test("a historical event imported before overflow support keeps its ID on reimport", async (t) => {
+  const directory = tempHome("agent-lcm-legacy-overflow-");
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const config = loadConfig({ home: path.join(directory, "lcm") });
+  fs.mkdirSync(config.home);
+  const source = writeToolResultFixture(directory, "codex", "synthetic result ".repeat(4_500));
+  const events: string[] = [];
+  await readCodexSessions(source, ({ event }) => {
+    assert.equal(event.payload.overflow_ref, undefined);
+    events.push(JSON.stringify(event));
+  });
+  assert.equal(events.length, 2);
+  fs.writeFileSync(config.rawLogPath, `${events.join("\n")}\n`);
+
+  const result = runCli(["import", "--harness", "codex", source, "--json"], {
+    env: { AGENT_LCM_HOME: config.home },
+  });
+  assertCliOk(result);
+  assert.equal(JSON.parse(result.stdout).events_imported, 0);
+  assert.equal(JSON.parse(result.stdout).events_skipped_duplicate, 2);
+  assert.equal(fs.existsSync(config.overflowDir), false);
+});
+
+function searchImportedOverflow(marker: string, env: NodeJS.ProcessEnv):
+  Array<{ harness: string; session_id: string; snippet: string }> {
+  const [response] = runMcp([{
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "lcm_grep", arguments: { query: marker, contentScope: "overflow" } },
+  }], env);
+  return response.result.structuredContent.overflow_matches;
+}
+
+function writeToolResultFixture(
+  directory: string,
+  harness: "codex" | "claude" | "copilot" | "vscode" | "kiro",
+  result: string,
+): string {
+  const timestamp = "2026-08-01T10:00:00.000Z";
+  const sessionId = "tool-overflow";
+  const callId = "tool-call";
+  const toolName = "Read";
+  const sources = {
+    codex: {
+      file: "rollout.jsonl",
+      rows: [
+        { timestamp, type: "session_meta", payload: { id: sessionId, cwd: "/tmp/tool-overflow" } },
+        { timestamp, type: "response_item", payload: { type: "function_call_output", call_id: callId, output: result } },
+      ],
+    },
+    claude: {
+      file: "claude.jsonl",
+      rows: [
+        { timestamp, sessionId, type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: callId, name: toolName }] } },
+        { timestamp, sessionId, type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: result }] } },
+      ],
+    },
+    copilot: {
+      file: "events.jsonl",
+      rows: [{ timestamp, sessionId, type: "postToolUse", tool_name: toolName, tool_response: result }],
+    },
+    vscode: {
+      file: "otlp.json",
+      rows: [{ resourceSpans: [{ scopeSpans: [{ spans: [{
+        name: "execute_tool Read",
+        startTimeUnixNano: "1785578584000000000",
+        attributes: [
+          { key: "gen_ai.conversation.id", value: { stringValue: sessionId } },
+          { key: "gen_ai.tool.name", value: { stringValue: toolName } },
+          { key: "gen_ai.tool.result", value: { stringValue: result } },
+        ],
+      }] }] }] }],
+    },
+    kiro: {
+      file: "kiro.jsonl",
+      rows: [{
+        method: "session/notification",
+        params: { sessionId, update: { sessionUpdate: "ToolCallUpdate", toolCallId: callId, title: toolName, result } },
+      }],
+    },
+  };
+  const { file, rows } = sources[harness];
+  const source = path.join(directory, file);
+  fs.writeFileSync(source, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
+  return source;
+}
 
 function writeCodexSession(file: string, sessionId: string, messageCount: number, role: "user" | "assistant"): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
