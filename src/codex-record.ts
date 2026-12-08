@@ -7,9 +7,12 @@ import {
   isSyntheticContextText,
   type MessageFingerprintState,
 } from "./codex-message.ts";
-import { normalizeHookEvent, type NormalizedEvent } from "./events.ts";
+import type { LcmLimits } from "./config.ts";
+import { normalizeHookEvent } from "./events.ts";
+import { prepareImportedEvent, type ImportedEvent } from "./import-events.ts";
 
 export type ImportState = MessageFingerprintState & {
+  readonly overflowLimits?: LcmLimits;
   cwd?: string;
   repoRoot?: string;
   gitBranch?: string;
@@ -21,7 +24,7 @@ export function codexRecordToEvent(
   record: Record<string, unknown>,
   file: string,
   state: ImportState,
-): NormalizedEvent | undefined {
+): ImportedEvent | undefined {
   const payload = isRecord(record.payload) ? record.payload : {};
   const type = stringValue(record.type);
   const timestamp = stringValue(record.timestamp) || stringValue(payload.timestamp) || new Date(0).toISOString();
@@ -247,21 +250,23 @@ function normalizeImportEvent(args: {
   cwd: string;
   payload: Record<string, unknown>;
   state: ImportState;
-}): NormalizedEvent {
-  return normalizeHookEvent({
+}): ImportedEvent {
+  const payload = {
+    ...args.payload,
+    session_id: args.sessionId,
+    cwd: args.cwd,
+    ...(args.state.turnId ? { turn_id: args.state.turnId } : {}),
+  };
+  const event = normalizeHookEvent({
     hookEvent: args.hookEvent,
-    rawInput: JSON.stringify({
-      ...args.payload,
-      session_id: args.sessionId,
-      cwd: args.cwd,
-      ...(args.state.turnId ? { turn_id: args.state.turnId } : {}),
-    }),
+    rawInput: JSON.stringify(payload),
     now: () => new Date(args.timestamp),
     repo: {
       repoRoot: args.state.repoRoot,
       gitBranch: args.state.gitBranch,
     },
   });
+  return prepareImportedEvent(event, payload, args.state.overflowLimits);
 }
 
 function basePayload(

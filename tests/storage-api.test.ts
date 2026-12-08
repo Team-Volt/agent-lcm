@@ -90,6 +90,7 @@ const storageApiTypeExportCount: StorageApiTypeExports["length"] = 36;
 type PublicMethodNames = readonly [
   "close",
   "hasEvent",
+  "eventIdsWithoutOverflow",
   "ingest",
   "ingestMany",
   "rebuildSessionMemorySummaries",
@@ -120,6 +121,7 @@ type PublicMethodNames = readonly [
 const publicMethodNames: PublicMethodNames = [
   "close",
   "hasEvent",
+  "eventIdsWithoutOverflow",
   "ingest",
   "ingestMany",
   "rebuildSessionMemorySummaries",
@@ -166,10 +168,10 @@ test("storage module preserves its named runtime exports", () => {
   assert.deepEqual(Object.keys(storageModule).sort(), ["LcmStorage", "createStorage"]);
 });
 
-test("storage factory exposes all 27 public methods", () => {
+test("storage factory exposes all 28 public methods", () => {
   const storage = createStorage({ home: tempHome() });
   try {
-    assert.equal(publicMethodNames.length, 27);
+    assert.equal(publicMethodNames.length, 28);
     assert.equal(hasOnlyCurrentPublicMethods, true);
     assert.equal(hasNoInvalidPublicMethods, true);
     for (const methodName of publicMethodNames) {

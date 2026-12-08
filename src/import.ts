@@ -1,9 +1,13 @@
 import type { LcmConfig } from "./config.ts";
 import { daemonRequest, ensureDaemon } from "./daemon-client.ts";
 import type { NormalizedEvent } from "./events.ts";
+import type { ImportedEvent } from "./import-events.ts";
 import { readImportedSession } from "./import-formats.ts";
 import { importFiles, importSources, needsExportHarnesses } from "./import-sources.ts";
 import type { ImportHarness, ImportOptions, ImportProgress, ImportReport } from "./import-types.ts";
+import { acquireMaintenanceLock } from "./maintenance.ts";
+import { overflowReferenceFromEvent, prepareEventOverflow } from "./overflow.ts";
+import { readAllRawEvents } from "./raw-log.ts";
 import type { IngestManyResult } from "./storage-types.ts";
 
 export type { ImportHarness, ImportOptions, ImportProgress, ImportReport } from "./import-types.ts";
@@ -12,6 +16,10 @@ const BATCH_SIZE = 5000;
 const DAEMON_REQUEST_OVERHEAD_BYTES = 1024;
 
 type ImportIngestReport = IngestManyResult & { rebuiltSessions: string[] };
+type PendingEvent = {
+  readonly event: NormalizedEvent;
+  readonly overflow?: ReturnType<typeof prepareEventOverflow>;
+};
 
 export async function importSessions(options: ImportOptions): Promise<ImportReport> {
   if ((options.all === true) === (options.harness !== undefined)) throw new Error("Pass exactly one of --all or --harness.");
@@ -35,17 +43,42 @@ export async function importSessions(options: ImportOptions): Promise<ImportRepo
     harnesses: selections.map((selection) => ({ harness: selection.harness, sessions: selection.files.length })),
   });
   if (!options.dryRun) await ensureDaemon(options.config);
-  const pending: NormalizedEvent[] = [];
-  const maxBatchBytes = options.config.limits.maxInputBytes - DAEMON_REQUEST_OVERHEAD_BYTES;
+  const { config } = options;
+  const pending: PendingEvent[] = [];
+  const maxBatchBytes = config.limits.maxInputBytes - DAEMON_REQUEST_OVERHEAD_BYTES;
   let pendingBytes = 2;
+  let pendingOverflowBytes = 0;
+  let legacyIdsFromRawLog: Set<string> | undefined;
 
   const flush = async (): Promise<void> => {
-    if (pending.length === 0 || options.dryRun) return;
-    const ingested = await daemonRequest<ImportIngestReport>(options.config, "ingest", { events: pending });
+    if (pending.length === 0) return;
+    const overflowIds = pending.flatMap(({ event, overflow }) => overflow ? [event.event_id] : []);
+    const release = overflowIds.length > 0 ? acquireMaintenanceLock(config, 5_000) : undefined;
+    if (overflowIds.length > 0 && !release) throw new Error("Storage maintenance is running. Retry the import.");
+    let ingested: ImportIngestReport;
+    try {
+      let legacyIds: ReadonlySet<string> | undefined;
+      if (overflowIds.length > 0) {
+        const response = await daemonRequest<{ legacyEventIds?: string[] }>(config, "ingest", {
+          events: [], checkOverflowEventIds: overflowIds,
+        });
+        if (response.legacyEventIds) legacyIds = new Set(response.legacyEventIds);
+        else legacyIds = legacyIdsFromRawLog ??= readLegacyOverflowEventIds(config);
+      }
+      const events = pending.map(({ event, overflow }) => {
+        if (!overflow || legacyIds?.has(event.event_id)) return event;
+        overflow.publish();
+        return overflow.event;
+      });
+      ingested = await daemonRequest<ImportIngestReport>(config, "ingest", { events });
+    } finally {
+      release?.();
+    }
     report.events_imported += ingested.imported;
     report.events_skipped_duplicate += ingested.skippedDuplicate;
     pending.length = 0;
     pendingBytes = 2;
+    pendingOverflowBytes = 0;
   };
 
   for (const selection of selections) {
@@ -67,33 +100,43 @@ export async function importSessions(options: ImportOptions): Promise<ImportRepo
     for (const file of files) {
       report.sessions_scanned += 1;
       sessionsCompleted += 1;
-      let events: NormalizedEvent[];
+      let importedSession = false;
+      const onEvent = ({ event, overflow: content }: ImportedEvent): void | Promise<void> => {
+        importedSession = true;
+        if (options.dryRun) return;
+        try {
+          const overflow = content === undefined ? undefined : prepareEventOverflow(config, event, content);
+          const overflowBytes = overflow?.bytes ?? 0;
+          const itemBytes = Buffer.byteLength(JSON.stringify(overflow?.event ?? event), "utf8");
+          if (itemBytes + 2 > maxBatchBytes) throw new Error("Imported event exceeds the daemon request limit.");
+          const enqueue = () => {
+            pendingBytes += (pending.length > 0 ? 1 : 0) + itemBytes;
+            pendingOverflowBytes += overflowBytes;
+            pending.push({ event, overflow });
+            touchedSessions.add(event.session_id);
+          };
+          if (pending.length > 0 && (
+            pending.length >= BATCH_SIZE ||
+            pendingBytes + 1 + itemBytes > maxBatchBytes ||
+            pendingOverflowBytes + overflowBytes > config.limits.maxOverflowInputBytes
+          )) {
+            return flush().then(enqueue).catch(throwImportWriteError);
+          }
+          enqueue();
+        } catch (error) {
+          throwImportWriteError(error);
+        }
+      };
       try {
-        const parsed = await readImportedSession(selection.harness, file);
-        events = [...parsed.events];
-        report.records_rejected += parsed.errors.length;
-        for (const error of parsed.errors) addFailure(report, error.source, error.error);
+        const errors = await readImportedSession(selection.harness, file, onEvent, options.dryRun ? undefined : config.limits);
+        report.records_rejected += errors.length;
+        for (const error of errors) addFailure(report, error.source, error.error);
       } catch (error) {
+        if (error instanceof ImportWriteError) throw error.cause;
         report.records_rejected += 1;
         addFailure(report, file, error instanceof Error ? error.message : String(error));
-        options.onProgress?.({
-          phase: "session", harness: selection.harness, sessionsCompleted, sessionsTotal: files.length,
-          sessionsCompletedTotal: report.sessions_scanned, totalSessions,
-        });
-        continue;
       }
-      if (events.length > 0) report.sessions_imported += 1;
-      for (const item of events) {
-        if (options.dryRun) continue;
-        const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8");
-        if (itemBytes + 2 > maxBatchBytes) throw new Error("Imported event exceeds the daemon request limit.");
-        if (pending.length > 0 && (pending.length >= BATCH_SIZE || pendingBytes + 1 + itemBytes > maxBatchBytes)) {
-          await flush();
-        }
-        pendingBytes += (pending.length > 0 ? 1 : 0) + itemBytes;
-        pending.push(item);
-        touchedSessions.add(item.session_id);
-      }
+      if (importedSession) report.sessions_imported += 1;
       options.onProgress?.({
         phase: "session", harness: selection.harness, sessionsCompleted, sessionsTotal: files.length,
         sessionsCompletedTotal: report.sessions_scanned, totalSessions,
@@ -107,6 +150,20 @@ export async function importSessions(options: ImportOptions): Promise<ImportRepo
     });
   }
   return report;
+}
+
+class ImportWriteError extends Error {}
+
+function throwImportWriteError(cause: unknown): never {
+  throw new ImportWriteError("Failed to write an imported event.", { cause });
+}
+
+function readLegacyOverflowEventIds(config: LcmConfig): Set<string> {
+  const ids = new Set<string>();
+  for (const event of readAllRawEvents(config)) {
+    if (event.hook_event === "PostToolUse" && !overflowReferenceFromEvent(event)) ids.add(event.event_id);
+  }
+  return ids;
 }
 
 async function rebuildImportedSessions(config: LcmConfig, sessions: ReadonlySet<string>, maxBatchBytes: number): Promise<void> {

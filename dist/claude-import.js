@@ -2,8 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { mapImportedEvent } from "./import-events.js";
-export async function readClaudeSession(file) {
-    const events = [];
+export async function readClaudeSession(file, onEvent, overflowLimits) {
     const errors = [];
     const pendingTools = new Map();
     const input = fs.createReadStream(file, { encoding: "utf8" });
@@ -14,14 +13,24 @@ export async function readClaudeSession(file) {
             lineNumber += 1;
             if (line.trim().length === 0)
                 continue;
+            let events;
             try {
                 const value = JSON.parse(line);
                 if (!isRecord(value))
                     throw new Error("record is not an object");
-                events.push(...recordEvents(value, { file, lineNumber, pendingTools }));
+                events = recordEvents(value, { file, lineNumber, pendingTools, overflowLimits });
             }
             catch (error) {
                 errors.push({ source: file, error: `line ${lineNumber}: ${error instanceof Error ? error.message : String(error)}` });
+                continue;
+            }
+            for (const event of events) {
+                const delivery = onEvent(event);
+                if (delivery) {
+                    lines.pause();
+                    await delivery;
+                    lines.resume();
+                }
             }
         }
     }
@@ -29,7 +38,7 @@ export async function readClaudeSession(file) {
         lines.close();
         input.destroy();
     }
-    return { events, errors };
+    return errors;
 }
 function recordEvents(record, context) {
     if (record.isSidechain === true)
@@ -64,7 +73,7 @@ function userEvents(record, message, context) {
                 tool_input: pending.input,
                 tool_response: block.content,
                 is_error: block.is_error === true,
-            }, context.file, `${context.lineNumber}:tool-result:${blockIndex}`, recordTimestamp(record))];
+            }, context.file, `${context.lineNumber}:tool-result:${blockIndex}`, recordTimestamp(record), context.overflowLimits)];
     });
     if (blocks.some((block) => block.type === "tool_result"))
         return results;

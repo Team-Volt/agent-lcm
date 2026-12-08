@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { gunzipSync } from "node:zlib";
 import { loadConfig } from "./config.js";
 import { parsePersistedEvent } from "./event-codec.js";
-import { readManifest, segmentStoreState, segmentTimestampBounds, writeManifestAtomic } from "./raw-segments.js";
+import { nextSegmentId, readManifest, segmentStoreState, segmentTimestampBounds, writeManifestAtomic } from "./raw-segments.js";
 const RAW_LOG_LOCK_TIMEOUT_MS = 10_000;
 const RAW_LOG_LOCK_POLL_MS = 10;
 const DEFAULT_SEGMENT_CAP_BYTES = 64 * 1024 * 1024;
@@ -118,21 +118,21 @@ export function* readAllRawEvents(config) {
     for (const located of readAllLocatedRawEvents(config))
         yield located.event;
 }
-export function* readAllLocatedRawEvents(config) {
+export function* readAllLocatedRawEvents(config, onMalformedLine) {
     const manifest = readManifest(config.manifestPath);
     if (manifest.migration?.complete === false) {
-        for (const event of readRawFileEvents(relativeStorePath(config, manifest.migration.legacy_path)))
+        for (const event of readRawFileEvents(relativeStorePath(config, manifest.migration.legacy_path), onMalformedLine))
             yield { event };
-        yield* readActiveRawEvents(config);
+        yield* readActiveRawEvents(config, onMalformedLine);
         return;
     }
     for (const record of manifest.segments) {
-        yield* readSegmentLocatedEvents(config, record);
+        yield* readSegmentLocatedEvents(config, record, onMalformedLine);
     }
-    yield* readActiveRawEvents(config);
+    yield* readActiveRawEvents(config, onMalformedLine);
 }
-export function* readActiveRawEvents(config) {
-    yield* readRawFileLocatedEvents(config.rawLogPath, activeSegmentId(config));
+export function* readActiveRawEvents(config, onMalformedLine) {
+    yield* readRawFileLocatedEvents(config.rawLogPath, activeSegmentId(config), onMalformedLine);
 }
 export function readAllRawLog(config) {
     const events = [];
@@ -312,7 +312,7 @@ function rotateActiveRawLog(config) {
     if (!fs.existsSync(config.rawLogPath) || fs.statSync(config.rawLogPath).size === 0)
         return;
     const manifest = readManifest(config.manifestPath);
-    const id = nextSegmentId(manifest.segments);
+    const id = nextSegmentId(manifest);
     const relativePath = path.join("segments", `${id}.jsonl`);
     const destinationPath = path.join(config.home, relativePath);
     if (fs.existsSync(destinationPath))
@@ -343,15 +343,8 @@ function rotateActiveRawLog(config) {
         throw error;
     }
 }
-function nextSegmentId(segments) {
-    const lastNumericId = segments.reduce((maximum, segment) => {
-        const value = /^[0-9]+$/u.test(segment.id) ? Number(segment.id) : 0;
-        return Number.isSafeInteger(value) ? Math.max(maximum, value) : maximum;
-    }, 0);
-    return String(lastNumericId + 1).padStart(16, "0");
-}
 function activeSegmentId(config) {
-    return nextSegmentId(readManifest(config.manifestPath).segments);
+    return nextSegmentId(readManifest(config.manifestPath));
 }
 function segmentPath(config, record) {
     const targetPath = path.resolve(config.home, record.path);
@@ -361,14 +354,14 @@ function segmentPath(config, record) {
     }
     return targetPath;
 }
-function* readSegmentLocatedEvents(config, record) {
+function* readSegmentLocatedEvents(config, record, onMalformedLine) {
     const targetPath = segmentPath(config, record);
     if (!record.compressed) {
         verifyPlainSegment(targetPath, record);
-        yield* readRawFileLocatedEvents(targetPath, record.id);
+        yield* readRawFileLocatedEvents(targetPath, record.id, onMalformedLine);
         return;
     }
-    yield* readRawBufferLocatedEvents(readVerifiedSegmentContent(targetPath, record), record.id);
+    yield* readRawBufferLocatedEvents(readVerifiedSegmentContent(targetPath, record), record.id, onMalformedLine);
 }
 function readSegmentLog(config, record) {
     const targetPath = segmentPath(config, record);
@@ -443,7 +436,7 @@ function hashRawFile(rawLogPath) {
     }
     return hash.digest("hex");
 }
-function* readRawFileEvents(rawLogPath) {
+function* readRawFileEvents(rawLogPath, onMalformedLine) {
     if (!fs.existsSync(rawLogPath))
         return;
     for (const line of readRawFileLines(rawLogPath)) {
@@ -452,9 +445,11 @@ function* readRawFileEvents(rawLogPath) {
         const event = parsePersistedEvent(line);
         if (event)
             yield event;
+        else
+            onMalformedLine?.();
     }
 }
-function* readRawFileLocatedEvents(rawLogPath, segmentId) {
+function* readRawFileLocatedEvents(rawLogPath, segmentId, onMalformedLine) {
     if (!fs.existsSync(rawLogPath))
         return;
     for (const record of readRawFileLineRecords(rawLogPath)) {
@@ -464,9 +459,11 @@ function* readRawFileLocatedEvents(rawLogPath, segmentId) {
         if (event) {
             yield { event, location: { segmentId, offset: record.offset, length: record.length } };
         }
+        else
+            onMalformedLine?.();
     }
 }
-function* readRawBufferLocatedEvents(content, segmentId) {
+function* readRawBufferLocatedEvents(content, segmentId, onMalformedLine) {
     let lineStart = 0;
     for (let index = 0; index <= content.length; index += 1) {
         if (index < content.length && content[index] !== 0x0a)
@@ -477,6 +474,8 @@ function* readRawBufferLocatedEvents(content, segmentId) {
             const event = parsePersistedEvent(line);
             if (event)
                 yield { event, location: { segmentId, offset: lineStart, length } };
+            else
+                onMalformedLine?.();
         }
         lineStart = index + 1;
     }

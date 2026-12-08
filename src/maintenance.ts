@@ -8,12 +8,15 @@ import type { LcmConfig } from "./config.ts";
 import { parsePersistedEvent } from "./event-codec.ts";
 import type { NormalizedEvent } from "./events.ts";
 import { segmentedRawLogState, withRawLogLock } from "./raw-log.ts";
-import { emptySegmentManifest, readManifest, segmentTimestampBounds, writeManifestAtomic, type SegmentRecord } from "./raw-segments.ts";
+import { emptySegmentManifest, nextSegmentId, readManifest, segmentTimestampBounds, writeManifestAtomic, type SegmentRecord } from "./raw-segments.ts";
 import {
+  advanceRawLogState,
   backfillLocatorMetadata,
   clearVerifiedRawJson,
   indexEventInTransaction,
+  indexedRawLogState,
   invalidateRawLogState,
+  isRawLogIndexed,
   recordRawLogState,
   segmentsNeedRawJsonClearing,
 } from "./storage-persistence.ts";
@@ -103,21 +106,26 @@ export function migrationInProgress(config: LcmConfig): boolean {
   return readManifest(config.manifestPath).migration?.complete === false;
 }
 
+export function acquireMaintenanceLock(config: LcmConfig, timeout = 0): (() => void) | undefined {
+  fs.mkdirSync(config.home, { recursive: true, mode: 0o700 });
+  const coordinator = new DatabaseSync(config.maintenancePath, { timeout });
+  try {
+    fs.chmodSync(config.maintenancePath, 0o600);
+    coordinator.exec("BEGIN IMMEDIATE");
+    return () => coordinator.close();
+  } catch (error) {
+    coordinator.close();
+    if (error instanceof Error && Reflect.get(error, "errcode") === 5) return undefined;
+    throw error;
+  }
+}
+
 export function runMaintenanceOnce(config: LcmConfig, options: MaintenanceOptions = {}): MaintenanceReport {
   const empty = { migrated: 0, compressed: 0, expired: 0, cleared: 0, quarantined: 0, errors: [] } satisfies MaintenanceReport;
   if (!fs.existsSync(config.manifestPath)) return empty;
-  fs.mkdirSync(config.home, { recursive: true, mode: 0o700 });
-  const coordinator = new DatabaseSync(config.maintenancePath, { timeout: 0 });
-  let locked = false;
+  const release = acquireMaintenanceLock(config);
+  if (!release) return empty;
   try {
-    fs.chmodSync(config.maintenancePath, 0o600);
-    try {
-      coordinator.exec("BEGIN IMMEDIATE");
-      locked = true;
-    } catch (error) {
-      if (error instanceof Error && Reflect.get(error, "errcode") === 5) return empty;
-      throw error;
-    }
     const migration = migrateLegacy(config, options);
     if (migrationInProgress(config) || migration.errors.length > 0) return migration;
     const segments = maintainSegments(config, options.now ?? (() => new Date()));
@@ -130,8 +138,7 @@ export function runMaintenanceOnce(config: LcmConfig, options: MaintenanceOption
       errors: segments.errors,
     };
   } finally {
-    if (locked) coordinator.exec("ROLLBACK");
-    coordinator.close();
+    release();
   }
 }
 
@@ -231,7 +238,7 @@ function maintainSegments(config: LcmConfig, now: () => Date): MaintenanceReport
       try {
         if (record.compressed) verifyArchivedSegment(config, record);
         else {
-          compressSegment(config, record);
+          compressSegment(config, record, db);
           compressed += 1;
         }
       } catch (error) {
@@ -245,10 +252,6 @@ function maintainSegments(config: LcmConfig, now: () => Date): MaintenanceReport
     if (db && (cleared > 0 || retention.expired > 0)) {
       db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
       db.exec("VACUUM");
-    }
-    if (db && errors.length === 0) {
-      const state = withRawLogLock(config.rawLogPath, () => segmentedRawLogState(config));
-      recordRawLogState(db, state);
     }
     return { migrated: 0, compressed, expired: retention.expired, cleared, quarantined: 0, errors };
   } finally {
@@ -267,9 +270,23 @@ function expireSegments(
   const manifest = readManifest(config.manifestPath);
   const expired = manifest.segments.filter((record) => record.last_timestamp < cutoff);
   if (expired.length === 0) return { expired: 0, errors: [] };
+  const expiredIds = new Set(expired.map((record) => record.id));
+  const publishExpiration = () => withRawLogLock(config.rawLogPath, () => {
+    const before = segmentedRawLogState(config);
+    const current = readManifest(config.manifestPath);
+    const next = { ...current, segments: current.segments.filter((record) => !expiredIds.has(record.id)) };
+    const activeId = nextSegmentId(current);
+    if (nextSegmentId(next) !== activeId) next.minimum_active_segment_id = activeId;
+    writeManifestAtomic(config.manifestPath, next);
+    return { before, after: segmentedRawLogState(config) };
+  });
+  const readDataVersion = db?.prepare("PRAGMA data_version");
+  let previouslyIndexed: string | undefined;
+  let removalVersion: number | undefined;
   if (db) {
     db.exec("BEGIN IMMEDIATE");
     try {
+      previouslyIndexed = indexedRawLogState(db);
       invalidateRawLogState(db);
       for (const record of expired) {
         db.prepare("DELETE FROM event_fts WHERE rowid IN (SELECT rowid FROM events WHERE segment_id = ?1)").run(record.id);
@@ -279,25 +296,33 @@ function expireSegments(
       db.prepare(`
         UPDATE sessions SET event_count = (SELECT COUNT(*) FROM events WHERE events.session_id = sessions.session_id)
       `).run();
+      removalVersion = Number(readDataVersion?.get()?.data_version);
       db.exec("COMMIT");
     } catch (error) {
       db.exec("ROLLBACK");
       throw error;
     }
   }
-  const expiredIds = new Set(expired.map((record) => record.id));
-  withRawLogLock(config.rawLogPath, () => {
-    const current = readManifest(config.manifestPath);
-    writeManifestAtomic(config.manifestPath, {
-      ...current,
-      segments: current.segments.filter((record) => !expiredIds.has(record.id)),
-    });
-  });
+
+  const state = publishExpiration();
+  if (db && previouslyIndexed === JSON.stringify(state.before)) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (removalVersion === Number(readDataVersion?.get()?.data_version)
+        && JSON.stringify(state.after) === JSON.stringify(segmentedRawLogState(config))) {
+        recordRawLogState(db, state.after);
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
   for (const record of expired) {
     const targetPath = path.join(config.home, record.path);
     if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
   }
-  if (db) removeOrphanOverflow(config, db);
+  if (db && isRawLogIndexed(db, config)) removeOrphanOverflow(config, db);
   return { expired: expired.length, errors: [] };
 }
 
@@ -314,7 +339,7 @@ function removeOrphanOverflow(config: LcmConfig, db: DatabaseSync): void {
   }
 }
 
-function compressSegment(config: LcmConfig, record: SegmentRecord): void {
+function compressSegment(config: LcmConfig, record: SegmentRecord, db: DatabaseSync | undefined): void {
   const plainPath = path.join(config.home, record.path);
   const plain = fs.readFileSync(plainPath);
   verifySegmentContent(plain, record);
@@ -331,7 +356,8 @@ function compressSegment(config: LcmConfig, record: SegmentRecord): void {
     fs.closeSync(descriptor);
   }
   fs.renameSync(temporaryPath, compressedPath);
-  withRawLogLock(config.rawLogPath, () => {
+  const state = withRawLogLock(config.rawLogPath, () => {
+    const before = segmentedRawLogState(config);
     const manifest = readManifest(config.manifestPath);
     writeManifestAtomic(config.manifestPath, {
       ...manifest,
@@ -339,8 +365,10 @@ function compressSegment(config: LcmConfig, record: SegmentRecord): void {
         ? { ...current, path: relativePath, compressed: true }
         : current),
     });
+    return { before, after: segmentedRawLogState(config) };
   });
   fs.unlinkSync(plainPath);
+  if (db) advanceRawLogState(db, state.before, state.after);
 }
 
 function verifyArchivedSegment(config: LcmConfig, record: SegmentRecord): void {

@@ -8,10 +8,12 @@ import { readCodexSessions } from "./codex-import.ts";
 import { DAEMON_PROTOCOL_VERSION, LEGACY_COMPATIBLE_DAEMON_VERSION } from "./daemon-protocol.ts";
 import { decodePersistedEvent } from "./event-codec.ts";
 import type { NormalizedEvent } from "./events.ts";
+import type { ImportedEvent } from "./import-events.ts";
 import { drainInbox, type DrainInboxReport } from "./inbox.ts";
 import { callTool } from "./mcp-tools.ts";
 import { maintenanceNeeded, runMaintenanceOnce } from "./maintenance.ts";
 import { hasCode, ipcAddress, prepareIpcAddress, readOrCreateToken, sendDaemonRequest, tokenMatches, type DaemonRequest, type DaemonResponse } from "./ipc.ts";
+import { prepareEventOverflow } from "./overflow.ts";
 import { initializeIndex } from "./storage-persistence.ts";
 import { registerStoredEventReader } from "./stored-event.ts";
 import { createStorage, type LcmStorage } from "./storage.ts";
@@ -251,6 +253,11 @@ function ingestImportedEvents(config: LcmConfig, storage: DaemonStorage, params:
   const rebuildSessions = params.rebuildSessions === undefined ? undefined : stringSet(params.rebuildSessions);
   if (!rebuildSessions && params.rebuildSessions !== undefined) throw new Error("invalid daemon ingest sessions");
   const writer = writableStorage(config, storage);
+  if (params.checkOverflowEventIds !== undefined) {
+    const ids = stringSet(params.checkOverflowEventIds);
+    if (!ids || events.length || rebuildSessions) throw new Error("invalid daemon ingest overflow check");
+    return { legacyEventIds: [...writer.eventIdsWithoutOverflow([...ids])] };
+  }
   const result = writer.ingestMany(events, { rebuildSummaries: false });
   return {
     ...result,
@@ -336,21 +343,47 @@ async function ingestInboxEvents(
     const value = event.hook_event === "SubagentStop" ? event.payload.agent_transcript_path : undefined;
     return typeof value === "string" && value.trim().length > 0 ? [value.trim()] : [];
   }));
-  const imported: NormalizedEvent[] = [];
+  const imported: ImportedEvent[] = [];
+  const touchedSessions = new Set<string>();
+  let overflowBytes = 0;
+  const flush = async (): Promise<void> => {
+    if (imported.length === 0) return;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const batch = imported.splice(0);
+    overflowBytes = 0;
+    await enqueue(() => {
+      const writer = writableStorage(config, storage);
+      const legacyIds = writer.eventIdsWithoutOverflow(batch.flatMap(({ event, overflow }) =>
+        overflow === undefined ? [] : [event.event_id]));
+      const eventsToIngest = batch.map(({ event, overflow }) => {
+        if (overflow === undefined || legacyIds.has(event.event_id)) return event;
+        const prepared = prepareEventOverflow(config, event, overflow);
+        prepared.publish();
+        return prepared.event;
+      });
+      writer.ingestMany(eventsToIngest, { rebuildSummaries: false });
+    });
+  };
   for (const transcriptPath of transcriptPaths) {
-    const parsed = await readCodexSessions(transcriptPath, ({ event }) => imported.push(event));
+    const parsed = await readCodexSessions(transcriptPath, ({ event, overflow }) => {
+      const bytes = overflow === undefined ? 0 : Buffer.byteLength(overflow, "utf8");
+      const add = () => {
+        imported.push({ event, overflow });
+        overflowBytes += bytes;
+        touchedSessions.add(event.session_id);
+      };
+      if (imported.length >= IMPORT_BATCH_SIZE || overflowBytes + bytes > config.limits.maxOverflowInputBytes) {
+        return flush().then(add);
+      }
+      add();
+    }, config.limits);
     for (const error of parsed.errors) {
       process.stderr.write(`agent-lcm: failed to import subagent transcript: ${error.message}\n`);
     }
     const readError = parsed.errors.find((error) => error.line === undefined);
     if (readError) throw new Error(`failed to import subagent transcript: ${readError.message}`);
   }
-  const touchedSessions = new Set(imported.map((event) => event.session_id));
-  for (let index = 0; index < imported.length; index += IMPORT_BATCH_SIZE) {
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    const batch = imported.slice(index, index + IMPORT_BATCH_SIZE);
-    await enqueue(() => writableStorage(config, storage).ingestMany(batch, { rebuildSummaries: false }));
-  }
+  await flush();
   if (touchedSessions.size > 0) {
     await enqueue(() => writableStorage(config, storage).rebuildSessionMemorySummaries(touchedSessions));
   }

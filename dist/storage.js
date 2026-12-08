@@ -2,12 +2,14 @@ import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { loadConfig } from "./config.js";
 import { createNoteEvent } from "./events.js";
-import { cutOverLegacyLog, migrationInProgress } from "./maintenance.js";
-import { appendSegmentedEvents, readActiveRawEvents, readAllLocatedRawEvents, readAllRawEvents, readAllRawLog, readRawLog, RawLogLockTimeoutError, withRawLogLock, } from "./raw-log.js";
+import { overflowReferenceFromEvent } from "./overflow.js";
+import { cutOverLegacyLog } from "./maintenance.js";
+import { appendSegmentedEvents, readActiveRawEvents, readAllLocatedRawEvents, readAllRawEvents, RawLogLockTimeoutError, withRawLogLock, } from "./raw-log.js";
+import { readManifest } from "./raw-segments.js";
 import { describeMemory as describeStoredMemory, expandMemory as expandStoredMemory, expandQuery as expandStoredQuery, getContextPlan as readContextPlan, getFileRef as readFileRef, getFileRefsForSession as readFileRefsForSession, getOverflowRef as readOverflowRef, getRecentContext as readRecentContext, parseCursor, parseTimestamp, } from "./storage-context.js";
 import { packContext as packStoredContext } from "./storage-pack.js";
 import { derivedGraphEdgeCounts, derivedGraphNodeCounts, getStoredSessionGraph, } from "./storage-graph.js";
-import { DerivedIndexError, appliedCleanupReport, backfillDelegationParents as runDelegationParentBackfill, backfillFileRefs as runFileRefBackfill, backfillSessionMemorySummaries as runSummaryBackfill, clearDerivedIndex as clearStoredDerivedIndex, currentRawLogState, emptyCleanupReport, indexedEventsById as readIndexedEventsById, indexedActiveLogIsAppendOnly, indexedRawLogState as readIndexedRawLogState, indexEventInTransaction as indexStoredEventInTransaction, initializeIndex, inspectIndexForCleanup, isRawLogIndexed, knownEventIds as readKnownEventIds, optimizeIndex, previewCleanupReport, rawHealth as readRawHealth, readCachedRawEventIds, recordRawLogState as storeRawLogState, replaceCleanupSearchIndex, rollbackPreservingError, writableIndexHealth, } from "./storage-persistence.js";
+import { DerivedIndexError, appliedCleanupReport, backfillDelegationParents as runDelegationParentBackfill, backfillFileRefs as runFileRefBackfill, backfillSessionMemorySummaries as runSummaryBackfill, clearDerivedIndex as clearStoredDerivedIndex, currentRawLogState, emptyCleanupReport, indexedActiveEventsMatch, indexedEventMatches, indexedActiveLogIsAppendOnly, indexedRawLogState as readIndexedRawLogState, indexEventInTransaction as indexStoredEventInTransaction, initializeIndex, inspectIndexForCleanup, isRawLogIndexed, knownEventIds as readKnownEventIds, optimizeIndex, previewCleanupReport, rawHealth as readRawHealth, readCachedRawEventIds, recordRawLogState as storeRawLogState, replaceCleanupSearchIndex, rollbackPreservingError, writableIndexHealth, } from "./storage-persistence.js";
 import { clampLimit, searchStoredOverflow, searchStoredSessions, } from "./storage-search.js";
 import { getSessionMemorySummary as readSessionMemorySummary, getSummaryNodesForSession as readSummaryNodesForSession, rebuildSessionMemorySummary as materializeSessionMemorySummary, } from "./storage-summaries.js";
 import { getCurrentStoredSession, getStoredSession, listStoredSessions, sortedSessionIds, storageStats, storedUsage, } from "./storage-sessions.js";
@@ -35,21 +37,7 @@ export class LcmStorage {
             if (!this.readOnly) {
                 fs.chmodSync(this.config.indexPath, 0o600);
                 this.initialize();
-                if (migrationInProgress(this.config)) {
-                    const indexedCount = Number(this.db.prepare("SELECT COUNT(*) AS count FROM events").get()?.count ?? 0);
-                    if (indexedCount === 0)
-                        this.rebuildIndexFromRawStream();
-                    else
-                        this.replayActiveRawLogToIndex();
-                }
-                else {
-                    if (!this.rawLogIsIndexed()) {
-                        if (indexedActiveLogIsAppendOnly(this.db, this.config))
-                            this.replayActiveRawLogToIndex();
-                        else
-                            this.rebuildIndexFromRawStream();
-                    }
-                }
+                this.replayRawLogToIndex();
                 this.backfillDelegationParents();
                 this.backfillFileRefs();
                 this.backfillSessionMemorySummaries();
@@ -72,6 +60,24 @@ export class LcmStorage {
         const result = readCachedRawEventIds(this.config, this.rawEventIdCache);
         this.rawEventIdCache = result.cache;
         return result.eventIds.has(eventId);
+    }
+    eventIdsWithoutOverflow(eventIds) {
+        if (eventIds.length === 0)
+            return new Set();
+        if (this.db && this.rawLogIsIndexed()) {
+            return readKnownEventIds(this.db, this.config.rawLogPath, eventIds, { withoutOverflow: true });
+        }
+        const remaining = new Set(eventIds);
+        const known = new Set();
+        for (const event of readAllRawEvents(this.config)) {
+            if (!remaining.delete(event.event_id))
+                continue;
+            if (!overflowReferenceFromEvent(event))
+                known.add(event.event_id);
+            if (remaining.size === 0)
+                break;
+        }
+        return known;
     }
     ingest(event) {
         if (this.readOnly) {
@@ -293,109 +299,136 @@ export class LcmStorage {
     replayRawLogToIndex() {
         if (!this.db)
             return;
-        if (this.rawLogIsIndexed())
-            return;
-        const snapshot = withRawLogLock(this.config.rawLogPath, () => ({
-            rawLog: readAllRawLog(this.config),
-            state: this.rawLogState(),
-        }));
-        const rawLog = snapshot.rawLog;
-        const rawEvents = rawLog.events;
-        const indexedEvents = this.indexedEventsById();
-        const indexedIds = new Set(indexedEvents.keys());
-        if (rawLog.malformedLineCount > 0) {
-            const noun = rawLog.malformedLineCount === 1 ? "line" : "lines";
-            this.indexError = `Raw JSONL contains ${rawLog.malformedLineCount} malformed ${noun}; destructive index reconciliation is disabled until the log is repaired.`;
-        }
-        if (rawEvents.length === 0) {
-            if (indexedIds.size > 0 && rawLog.malformedLineCount === 0)
-                this.rebuildIndexFromRawStream();
-            else if (rawLog.malformedLineCount === 0)
-                this.recordRawLogState(snapshot.state);
+        const migration = readManifest(this.config.manifestPath).migration;
+        if (migration?.error) {
+            this.indexError = migration.error;
+            this.replayFromRawStream("append");
             return;
         }
-        const rawIds = new Set(rawEvents.map((event) => event.event_id));
-        const hasStaleIndexedRows = [...indexedIds].some((eventId) => !rawIds.has(eventId));
-        const hasChangedIndexedRows = rawEvents.some((event) => {
-            const indexedRaw = indexedEvents.get(event.event_id);
-            return indexedRaw !== undefined && indexedRaw !== JSON.stringify(event);
-        });
-        if ((hasStaleIndexedRows || hasChangedIndexedRows) && rawLog.malformedLineCount === 0) {
-            this.rebuildIndexFromRawStream();
+        if (migration?.complete === false) {
+            const hasIndexedEvents = this.db.prepare("SELECT 1 FROM events LIMIT 1").get() !== undefined;
+            if (hasIndexedEvents)
+                this.replayActiveRawLogToIndex();
+            else
+                this.replayFromRawStream("append");
             return;
         }
-        const missingEvents = rawEvents.filter((event) => !indexedIds.has(event.event_id));
-        if (missingEvents.length === 0) {
-            if (rawLog.malformedLineCount === 0)
-                this.recordRawLogState(snapshot.state);
+        if (this.rawLogIsIndexed()) {
+            this.indexError = undefined;
             return;
         }
-        const touchedSessions = new Set();
-        const missingIds = new Set(missingEvents.map((event) => event.event_id));
-        this.db.exec("BEGIN IMMEDIATE");
-        try {
-            for (const located of readAllLocatedRawEvents(this.config)) {
-                if (!missingIds.has(located.event.event_id))
-                    continue;
-                const result = this.indexEventInTransaction(located.event, { rebuildSummary: false }, located.location);
-                if (result.summaryTouched)
-                    touchedSessions.add(located.event.session_id);
-            }
-            this.rebuildTouchedSummarySessions(touchedSessions);
-            if (rawLog.malformedLineCount === 0)
-                this.recordRawLogState(snapshot.state);
-            this.db.exec("COMMIT");
-        }
-        catch (error) {
-            const failure = rollbackPreservingError(this.db, error).original;
-            this.indexError = failure instanceof Error ? failure.message : String(failure);
-        }
+        if (indexedActiveLogIsAppendOnly(this.db, this.rawLogState())
+            && this.replayActiveRawLogToIndex() !== "replace")
+            return;
+        let replay = this.replayFromRawStream("verify");
+        if (replay === "replace")
+            replay = this.replayFromRawStream("replace");
+        if (replay === "malformed")
+            this.replayFromRawStream("append");
     }
     replayActiveRawLogToIndex() {
         if (!this.db)
             return;
-        const rawLog = withRawLogLock(this.config.rawLogPath, () => readRawLog(this.config.rawLogPath));
-        if (rawLog.malformedLineCount > 0) {
-            this.indexError = `Active raw JSONL contains ${rawLog.malformedLineCount} malformed lines.`;
-        }
-        const indexedIds = this.knownEventIds(rawLog.events.map((event) => event.event_id));
-        const missingIds = new Set(rawLog.events.filter((event) => !indexedIds.has(event.event_id)).map((event) => event.event_id));
-        if (missingIds.size === 0)
-            return;
+        let malformedLineCount = 0;
+        const snapshot = withRawLogLock(this.config.rawLogPath, () => ({
+            events: Array.from(readActiveRawEvents(this.config, () => { malformedLineCount += 1; })),
+            state: this.rawLogState(),
+        }));
         const touchedSessions = new Set();
         this.db.exec("BEGIN IMMEDIATE");
         try {
-            for (const located of readActiveRawEvents(this.config)) {
-                if (!missingIds.has(located.event.event_id))
+            if (!this.rawLogStateMatches(snapshot.state)) {
+                this.db.exec("ROLLBACK");
+                return;
+            }
+            const verifyAppend = malformedLineCount === 0
+                && indexedActiveLogIsAppendOnly(this.db, snapshot.state)
+                && this.rawLogCanBeSynchronized(snapshot.state);
+            if (verifyAppend && !indexedActiveEventsMatch(this.db, snapshot.events)) {
+                this.db.exec("ROLLBACK");
+                return "replace";
+            }
+            const indexedIds = this.knownEventIds(snapshot.events.map(({ event }) => event.event_id));
+            for (const located of snapshot.events) {
+                if (indexedIds.has(located.event.event_id))
                     continue;
                 const result = this.indexEventInTransaction(located.event, { rebuildSummary: false }, located.location);
                 if (result.summaryTouched)
                     touchedSessions.add(located.event.session_id);
             }
             this.rebuildTouchedSummarySessions(touchedSessions);
+            const synchronized = verifyAppend && this.rawLogCanBeSynchronized(snapshot.state);
+            if (synchronized)
+                this.recordRawLogState(snapshot.state);
             this.db.exec("COMMIT");
+            if (synchronized)
+                this.indexError = undefined;
+            this.reportMalformedRawLines(malformedLineCount);
         }
         catch (error) {
             const failure = rollbackPreservingError(this.db, error).original;
             this.indexError = failure instanceof Error ? failure.message : String(failure);
         }
     }
-    rebuildIndexFromRawStream() {
+    replayFromRawStream(mode) {
         if (!this.db)
             return;
         const state = withRawLogLock(this.config.rawLogPath, () => this.rawLogState());
+        let malformedLineCount = 0;
         const touchedSessions = new Set();
         this.db.exec("BEGIN IMMEDIATE");
         try {
-            this.clearDerivedIndex();
-            for (const located of readAllLocatedRawEvents(this.config)) {
+            const canMarkSynchronized = mode !== "append";
+            if (!this.rawLogStateMatches(state) || (canMarkSynchronized && this.rawLogIsIndexed())) {
+                this.db.exec("ROLLBACK");
+                return;
+            }
+            if (mode === "replace")
+                clearStoredDerivedIndex(this.db);
+            const indexedEvent = mode === "verify"
+                ? this.db.prepare("SELECT segment_id, raw_offset, raw_length, raw_json FROM events WHERE event_id = ?1")
+                : undefined;
+            const updateLocator = mode === "verify" ? this.db.prepare(`
+        UPDATE events SET segment_id = ?1, raw_offset = ?2, raw_length = ?3 WHERE event_id = ?4
+      `) : undefined;
+            let eventCount = 0;
+            for (const located of readAllLocatedRawEvents(this.config, () => { malformedLineCount += 1; })) {
+                eventCount += 1;
+                const existing = indexedEvent?.get(located.event.event_id);
+                if (existing) {
+                    if (indexedEventMatches(existing, located))
+                        continue;
+                    if (located.location && existing.raw_json === JSON.stringify(located.event)) {
+                        const { segmentId, offset, length } = located.location;
+                        updateLocator?.run(segmentId, offset, length, located.event.event_id);
+                        continue;
+                    }
+                    this.db.exec("ROLLBACK");
+                    return "replace";
+                }
                 const result = this.indexEventInTransaction(located.event, { rebuildSummary: false }, located.location);
                 if (result.summaryTouched)
                     touchedSessions.add(located.event.session_id);
             }
+            this.reportMalformedRawLines(malformedLineCount);
+            if (canMarkSynchronized && malformedLineCount > 0) {
+                this.db.exec("ROLLBACK");
+                return "malformed";
+            }
+            if (indexedEvent && this.db.prepare("SELECT COUNT(*) AS count FROM events").get()?.count !== eventCount) {
+                this.db.exec("ROLLBACK");
+                return "replace";
+            }
             this.rebuildTouchedSummarySessions(touchedSessions);
-            this.recordRawLogState(state);
+            if (canMarkSynchronized && !this.rawLogCanBeSynchronized(state)) {
+                this.db.exec("ROLLBACK");
+                return;
+            }
+            if (canMarkSynchronized)
+                this.recordRawLogState(state);
             this.db.exec("COMMIT");
+            if (canMarkSynchronized)
+                this.indexError = undefined;
         }
         catch (error) {
             const rollback = rollbackPreservingError(this.db, error);
@@ -405,15 +438,22 @@ export class LcmStorage {
                 : `${message}; rollback failed: ${rollback.rollbackError instanceof Error ? rollback.rollbackError.message : String(rollback.rollbackError)}`;
         }
     }
-    clearDerivedIndex() {
-        if (this.db)
-            clearStoredDerivedIndex(this.db);
+    rawLogCanBeSynchronized(state) {
+        const migration = readManifest(this.config.manifestPath).migration;
+        return (migration === undefined || (migration.complete && migration.error === undefined))
+            && this.rawLogStateMatches(state);
+    }
+    rawLogStateMatches(state) {
+        return JSON.stringify(state) === JSON.stringify(this.rawLogState());
+    }
+    reportMalformedRawLines(count) {
+        if (count === 0)
+            return;
+        const noun = count === 1 ? "line" : "lines";
+        this.indexError = `Raw JSONL contains ${count} malformed ${noun}; destructive index reconciliation is disabled until the log is repaired.`;
     }
     knownEventIds(eventIds) {
         return readKnownEventIds(this.db, this.config.rawLogPath, eventIds);
-    }
-    indexedEventsById() {
-        return this.db ? readIndexedEventsById(this.db) : new Map();
     }
     rawLogIsIndexed() {
         return this.db ? isRawLogIndexed(this.db, this.config) : false;

@@ -1,6 +1,7 @@
 import path from "node:path";
 import { contentSourceText, contentText, isCrossShapeMessageDuplicate, isSyntheticContextText, } from "./codex-message.js";
 import { normalizeHookEvent } from "./events.js";
+import { prepareImportedEvent } from "./import-events.js";
 export function codexRecordToEvent(record, file, state) {
     const payload = isRecord(record.payload) ? record.payload : {};
     const type = stringValue(record.type);
@@ -212,20 +213,22 @@ export function codexRecordToEvent(record, file, state) {
     return undefined;
 }
 function normalizeImportEvent(args) {
-    return normalizeHookEvent({
+    const payload = {
+        ...args.payload,
+        session_id: args.sessionId,
+        cwd: args.cwd,
+        ...(args.state.turnId ? { turn_id: args.state.turnId } : {}),
+    };
+    const event = normalizeHookEvent({
         hookEvent: args.hookEvent,
-        rawInput: JSON.stringify({
-            ...args.payload,
-            session_id: args.sessionId,
-            cwd: args.cwd,
-            ...(args.state.turnId ? { turn_id: args.state.turnId } : {}),
-        }),
+        rawInput: JSON.stringify(payload),
         now: () => new Date(args.timestamp),
         repo: {
             repoRoot: args.state.repoRoot,
             gitBranch: args.state.gitBranch,
         },
     });
+    return prepareImportedEvent(event, payload, args.state.overflowLimits);
 }
 function basePayload(file, type, timestamp, state, fields) {
     return {

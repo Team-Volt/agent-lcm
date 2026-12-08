@@ -1,7 +1,10 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import type { LcmConfig } from "./config.ts";
 import type { HarnessName, NormalizedEvent } from "./events.ts";
+import { fsyncDirectory } from "./raw-segments.ts";
 import { sha256 } from "./redact.ts";
 
 export const DEFAULT_OVERFLOW_READ_BYTES = 64 * 1024;
@@ -34,6 +37,48 @@ export type OverflowSearchMatch = {
   snippet: string;
   scan_truncated: boolean;
 };
+
+export function prepareEventOverflow(config: LcmConfig, event: NormalizedEvent, content: string): {
+  readonly event: NormalizedEvent;
+  readonly bytes: number;
+  readonly publish: () => void;
+} {
+  const hash = sha256(content);
+  const filePath = path.join(config.overflowDir, `${hash}.json`);
+  const bytes = Buffer.byteLength(content, "utf8");
+  const reference = {
+    sha256: hash,
+    path: filePath,
+    byte_count: event.original_bytes,
+    sanitized_byte_count: bytes,
+  };
+  const storedEvent = { ...event, payload: { ...event.payload, overflow_ref: reference } };
+  return {
+    event: storedEvent,
+    bytes,
+    publish() {
+      if (fs.existsSync(filePath)) {
+        try {
+          const existing = overflowReferenceFromEvent(storedEvent);
+          if (existing && fs.lstatSync(filePath).isFile()) {
+            readVerifiedOverflowBuffer({ overflowDir: config.overflowDir, reference: existing });
+            return;
+          }
+        } catch {}
+      }
+      const created = fs.mkdirSync(config.overflowDir, { recursive: true, mode: 0o700 });
+      const temporary = path.join(config.overflowDir, `.${hash}.${randomUUID()}.tmp`);
+      try {
+        fs.writeFileSync(temporary, content, { flag: "wx", mode: 0o600, flush: true });
+        fs.renameSync(temporary, filePath);
+        fsyncDirectory(config.overflowDir);
+        if (created) fsyncDirectory(config.home);
+      } finally {
+        fs.rmSync(temporary, { force: true });
+      }
+    },
+  };
+}
 
 export function overflowReferenceFromEvent(event: NormalizedEvent): OverflowReference | undefined {
   const value = event.payload.overflow_ref;

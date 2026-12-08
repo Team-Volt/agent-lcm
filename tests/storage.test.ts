@@ -646,6 +646,44 @@ test("checksum failure preserves the indexed payload copy", () => {
   db.close();
 });
 
+test("writable recovery sees a changed event after maintenance archives it", (t) => {
+  const home = tempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const config = loadConfig({ home, env: {} });
+  const before = normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: "changed-archive", cwd: "/tmp", prompt: "oldarchivemarker" }),
+    env: {},
+    now,
+  });
+  const storage = createStorage({ config });
+  try {
+    storage.ingest(before);
+  } finally {
+    storage.close();
+  }
+
+  const raw = fs.readFileSync(config.rawLogPath, "utf8");
+  fs.writeFileSync(config.rawLogPath, raw.replace("oldarchivemarker", "newarchivemarker"));
+  appendSegmentedEvents(config, [normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: "new-active-archive", cwd: "/tmp", prompt: "active after rotation" }),
+    env: {},
+    now,
+  })], { segmentCapBytes: fs.statSync(config.rawLogPath).size + 1 });
+  assert.equal(runMaintenanceOnce(config).compressed, 1);
+
+  const reopened = createStorage({ config });
+  try {
+    assert.equal(reopened.searchSessions({ query: "oldarchivemarker" }).length, 0);
+    assert.equal(reopened.searchSessions({ query: "newarchivemarker" }).length, 1);
+    assert.deepEqual(reopened.getSessionMemorySummary(before.session_id)?.key_prompts, ["newarchivemarker"]);
+    assert.equal(reopened.health().index_synchronized, true);
+  } finally {
+    reopened.close();
+  }
+});
+
 test("rebuilds a deleted index with locators that allow archived payload clearing", () => {
   const home = tempHome();
   const config = loadConfig({ home });
@@ -691,8 +729,9 @@ test("rebuilds a deleted index with locators that allow archived payload clearin
   }
 });
 
-test("expires configured raw history while preserving session summaries", () => {
+test("expires configured raw history without losing summaries or an unindexed active payload", (t) => {
   const home = tempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   fs.writeFileSync(path.join(home, ".env"), "AGENT_LCM_RETENTION_DAYS=30\n", { mode: 0o600 });
   const config = loadConfig({ home });
   const oldEvent = normalizeHookEvent({
@@ -710,17 +749,96 @@ test("expires configured raw history while preserving session summaries", () => 
     env: {},
     now: () => new Date("2026-08-06T00:00:00.000Z"),
   });
-  appendSegmentedEvents(config, [next], { segmentCapBytes: fs.statSync(config.rawLogPath).size + 1 });
+  const content = JSON.stringify({ output: "durable unindexed payload" });
+  const sha = sha256(content);
+  const overflowPath = path.join(config.overflowDir, `${sha}.json`);
+  fs.mkdirSync(config.overflowDir);
+  fs.writeFileSync(overflowPath, content);
+  const active = {
+    ...next,
+    payload: {
+      ...next.payload,
+      overflow_ref: { path: overflowPath, sha256: sha, byte_count: content.length, sanitized_byte_count: content.length },
+    },
+  };
+  const [activeLocation] = appendSegmentedEvents(config, [active], {
+    segmentCapBytes: fs.statSync(config.rawLogPath).size + 1,
+  });
 
   const report = runMaintenanceOnce(config, { now: () => new Date("2026-08-06T00:00:00.000Z") });
 
   assert.equal(report.expired, 1);
   assert.equal(readManifest(config.manifestPath).segments.length, 0);
-  const db = new DatabaseSync(config.indexPath, { readOnly: true });
-  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM events WHERE event_id = ?1").get(oldEvent.event_id)?.count, 0);
-  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM sessions WHERE session_id = ?1").get(oldEvent.session_id)?.count, 1);
-  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM session_summaries WHERE session_id = ?1").get(oldEvent.session_id)?.count, 1);
-  db.close();
+  assert.equal(fs.readFileSync(overflowPath, "utf8"), content);
+  assert.deepEqual(readLocatedEvent(config, activeLocation), active);
+
+  const reopened = createStorage({ config });
+  try {
+    assert.equal(reopened.health().index_synchronized, true);
+    assert.deepEqual(reopened.getSession(active.session_id).events, [active]);
+    assert.deepEqual(reopened.getSession(oldEvent.session_id).events, []);
+    assert.deepEqual(reopened.getSessionMemorySummary(oldEvent.session_id)?.key_prompts, ["old detail"]);
+  } finally {
+    reopened.close();
+  }
+});
+
+test("retention preserves archived summaries after a manifest publication failure", { skip: process.platform === "win32" }, (t) => {
+  const home = tempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const config = loadConfig({ home, env: {} });
+  const retired = normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: "retention-publish-crash", cwd: "/tmp", prompt: "retained after interruption" }),
+    env: {},
+    now: () => new Date("2026-01-01T00:00:00.000Z"),
+  });
+  const active = normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: "retention-publish-active", cwd: "/tmp", prompt: "active after interruption" }),
+    env: {},
+    now: () => new Date("2026-08-06T00:00:00.000Z"),
+  });
+  const storage = createStorage({ config });
+  try {
+    storage.ingest(retired);
+  } finally {
+    storage.close();
+  }
+  appendSegmentedEvents(config, [active], { segmentCapBytes: fs.statSync(config.rawLogPath).size + 1 });
+  createStorage({ config }).close();
+  assert.equal(runMaintenanceOnce(config).compressed, 1);
+
+  const retention = loadConfig({ home, env: { AGENT_LCM_RETENTION_DAYS: "30" } });
+  const originalRename = fs.renameSync;
+  const originalSync = fs.fsyncSync;
+  let manifestRenamed = false;
+  const rename = t.mock.method(fs, "renameSync", (...args: Parameters<typeof fs.renameSync>) => {
+    originalRename(...args);
+    if (args[1] === retention.manifestPath) manifestRenamed = true;
+  });
+  const sync = t.mock.method(fs, "fsyncSync", (descriptor: number) => {
+    if (manifestRenamed) throw new Error("forced failure after retention manifest rename");
+    originalSync(descriptor);
+  });
+  try {
+    assert.throws(() => runMaintenanceOnce(retention, { now: () => new Date("2026-08-06T00:00:00.000Z") }),
+      /forced failure after retention manifest rename/u);
+  } finally {
+    rename.mock.restore();
+    sync.mock.restore();
+  }
+
+  assert.equal(readManifest(config.manifestPath).segments.length, 0);
+  const reopened = createStorage({ config });
+  try {
+    assert.deepEqual(reopened.getSession(retired.session_id).events, []);
+    assert.deepEqual(reopened.getSessionMemorySummary(retired.session_id)?.key_prompts, ["retained after interruption"]);
+    assert.deepEqual(reopened.getSession(active.session_id).events, [active]);
+    assert.equal(reopened.health().index_synchronized, true);
+  } finally {
+    reopened.close();
+  }
 });
 
 test("retention keeps an active segment whose newest timestamp is inside the window", () => {
@@ -1499,6 +1617,43 @@ test("reopening indexed storage reconciles same-ID raw-log payload edits", () =>
   assert.deepEqual(reopened.searchSessions({ query: "modified-000" }).map((session) => session.session_id), ["codex:raw-prefix-edit"]);
   reopened.close();
   fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("reopening detects a changed raw prefix even when new events were appended", (t) => {
+  const home = tempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const config = loadConfig({ home });
+  const seed = normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: "active-prefix", cwd: "/tmp", prompt: "previouspromptevidence" }),
+    env: {},
+    now,
+  });
+  const storage = createStorage({ config });
+  try {
+    storage.ingest(seed);
+  } finally {
+    storage.close();
+  }
+
+  const raw = fs.readFileSync(config.rawLogPath, "utf8");
+  fs.writeFileSync(config.rawLogPath, raw.replace("previouspromptevidence", "currentpromptevidence"));
+  appendSegmentedEvents(config, [normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: "active-tail", cwd: "/tmp", prompt: "appendedpromptevidence" }),
+    env: {},
+    now,
+  })]);
+
+  const reopened = createStorage({ config });
+  try {
+    assert.equal(reopened.searchSessions({ query: "previouspromptevidence" }).length, 0);
+    assert.equal(reopened.searchSessions({ query: "currentpromptevidence" }).length, 1);
+    assert.equal(reopened.searchSessions({ query: "appendedpromptevidence" }).length, 1);
+    assert.equal(reopened.health().index_synchronized, true);
+  } finally {
+    reopened.close();
+  }
 });
 
 test("ingest restores a raw event removed while storage remains open", () => {

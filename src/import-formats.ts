@@ -4,8 +4,8 @@ import readline from "node:readline";
 
 import { readClaudeSession } from "./claude-import.ts";
 import { readCodexSessions } from "./codex-import.ts";
-import type { NormalizedEvent } from "./events.ts";
-import { mapImportedEvent } from "./import-events.ts";
+import type { LcmLimits } from "./config.ts";
+import { mapImportedEvent, type ImportedEvent, type ImportEventSink } from "./import-events.ts";
 import type { ImportHarness } from "./import-types.ts";
 
 export type ImportReadError = {
@@ -13,30 +13,29 @@ export type ImportReadError = {
   readonly error: string;
 };
 
-export type ImportReadResult = {
-  readonly events: readonly NormalizedEvent[];
-  readonly errors: readonly ImportReadError[];
-};
-
-export async function readImportedSession(harness: ImportHarness, file: string): Promise<ImportReadResult> {
-  if (harness === "codex") return readCodex(file);
-  if (harness === "claude") return readClaudeSession(file);
-  if (harness === "cursor") return { events: readCursor(file), errors: [] };
-  if (file.endsWith(".jsonl")) return readJsonl(harness, file);
-  return { events: readJson(harness, file), errors: [] };
+export async function readImportedSession(
+  harness: ImportHarness,
+  file: string,
+  onEvent: ImportEventSink,
+  overflowLimits?: LcmLimits,
+): Promise<ImportReadError[]> {
+  if (harness === "codex") {
+    const parsed = await readCodexSessions(file, onEvent, overflowLimits);
+    return parsed.errors.map((error) => ({ source: error.file, error: error.message }));
+  }
+  if (harness === "claude") return readClaudeSession(file, onEvent, overflowLimits);
+  if (file.endsWith(".jsonl") && harness !== "cursor") return readJsonl(harness, file, onEvent, overflowLimits);
+  const events = harness === "cursor" ? readCursor(file) : readJson(harness, file, overflowLimits);
+  for (const event of events) await onEvent(event);
+  return [];
 }
 
-async function readCodex(file: string): Promise<ImportReadResult> {
-  const events: NormalizedEvent[] = [];
-  const parsed = await readCodexSessions(file, (record) => events.push(record.event));
-  return {
-    events,
-    errors: parsed.errors.map((error) => ({ source: error.file, error: error.message })),
-  };
-}
-
-async function readJsonl(harness: ImportHarness, file: string): Promise<ImportReadResult> {
-  const events: NormalizedEvent[] = [];
+async function readJsonl(
+  harness: ImportHarness,
+  file: string,
+  onEvent: ImportEventSink,
+  overflowLimits?: LcmLimits,
+): Promise<ImportReadError[]> {
   const errors: ImportReadError[] = [];
   const input = fs.createReadStream(file, { encoding: "utf8" });
   const lines = readline.createInterface({ input, crlfDelay: Infinity });
@@ -45,31 +44,37 @@ async function readJsonl(harness: ImportHarness, file: string): Promise<ImportRe
     for await (const line of lines) {
       position += 1;
       if (line.trim().length === 0) continue;
+      let event: ImportedEvent | undefined;
       try {
         const record: unknown = JSON.parse(line);
-        const event = mapRecord(harness, preparedRecord(harness, record), file, position);
-        if (event) events.push(event);
+        event = mapRecord(harness, preparedRecord(harness, record), file, position, overflowLimits);
       } catch (error) {
         errors.push({ source: file, error: error instanceof Error ? error.message : String(error) });
+      }
+      const delivery = event && onEvent(event);
+      if (delivery) {
+        lines.pause();
+        await delivery;
+        lines.resume();
       }
     }
   } finally {
     lines.close();
     input.destroy();
   }
-  return { events, errors };
+  return errors;
 }
 
-function readJson(harness: ImportHarness, file: string): NormalizedEvent[] {
+function* readJson(harness: ImportHarness, file: string, overflowLimits?: LcmLimits): Generator<ImportedEvent> {
   const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
   const records = harness === "vscode" ? vscodeRecords(parsed) : [parsed];
-  return records.flatMap((record, index) => {
-    const event = mapRecord(harness, preparedRecord(harness, record), file, index + 1);
-    return event ? [event] : [];
-  });
+  for (const [index, record] of records.entries()) {
+    const event = mapRecord(harness, preparedRecord(harness, record), file, index + 1, overflowLimits);
+    if (event) yield event;
+  }
 }
 
-function readCursor(file: string): NormalizedEvent[] {
+function readCursor(file: string): ImportedEvent[] {
   const text = fs.readFileSync(file, "utf8");
   const title = /^#\s+.*?:\s*(.+)$/mu.exec(text)?.[1]?.trim() || path.basename(file, path.extname(file));
   const chunks = [...text.matchAll(/^##\s+(User|Assistant)\s*\n+([\s\S]*?)(?=^##\s+|(?![\s\S]))/gmu)];
@@ -169,7 +174,13 @@ function preparedRecord(harness: ImportHarness, value: unknown): unknown {
   return value;
 }
 
-function mapRecord(harness: ImportHarness, value: unknown, file: string, position: number): NormalizedEvent | undefined {
+function mapRecord(
+  harness: ImportHarness,
+  value: unknown,
+  file: string,
+  position: number,
+  overflowLimits?: LcmLimits,
+): ImportedEvent | undefined {
   if (!isRecord(value)) throw new Error("record is not an object");
   const sessionId = stringValue(value.session_id) ?? stringValue(value.sessionId) ?? stringValue(value.conversation_id) ?? path.basename(file, path.extname(file));
   const role = stringValue(value.role)?.toLowerCase();
@@ -184,7 +195,7 @@ function mapRecord(harness: ImportHarness, value: unknown, file: string, positio
     ...(content && role === "user" && value.prompt === undefined ? { prompt: content } : {}),
     ...(content && role === "assistant" && value.last_assistant_message === undefined ? { last_assistant_message: content } : {}),
   };
-  return mapImportedEvent(harness, nativeEvent, payload, file, position, timestamp(value));
+  return mapImportedEvent(harness, nativeEvent, payload, file, position, timestamp(value), overflowLimits);
 }
 
 function knownEvent(harness: ImportHarness, candidate: string | undefined, role: string | undefined): string | undefined {
