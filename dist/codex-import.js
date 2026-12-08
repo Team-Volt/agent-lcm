@@ -7,19 +7,19 @@ import { harnessSessionId } from "./events.js";
 export function defaultCodexSessionsPath() {
     return path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "sessions");
 }
-export async function readCodexSessions(source, onRecord) {
+export async function readCodexSessions(source, onRecord, overflowLimits) {
     const report = { files_scanned: 0, records_read: 0, records_skipped: 0, errors: [] };
     const files = listJsonlFiles(path.resolve(source));
     if (files.length === 0)
         report.errors.push({ file: path.resolve(source), message: `No JSONL session files found at ${source}` });
     for (const file of files) {
         report.files_scanned += 1;
-        await readCodexSessionFile(file, report, onRecord);
+        await readCodexSessionFile(file, report, onRecord, overflowLimits);
     }
     return report;
 }
-async function readCodexSessionFile(file, report, onRecord) {
-    const state = {};
+async function readCodexSessionFile(file, report, onRecord, overflowLimits) {
+    const state = { overflowLimits };
     const rolloutSessionId = rolloutSessionIdFromFile(file);
     const input = fs.createReadStream(file, { encoding: "utf8" });
     const lines = readline.createInterface({ input, crlfDelay: Infinity });
@@ -30,23 +30,28 @@ async function readCodexSessionFile(file, report, onRecord) {
             if (line.trim().length === 0)
                 continue;
             report.records_read += 1;
-            let event;
+            let imported;
             try {
                 const parsed = JSON.parse(line);
                 if (!isRecord(parsed))
                     throw new Error("record is not an object");
-                event = codexRecordToEvent(parsed, file, state);
+                imported = codexRecordToEvent(parsed, file, state);
             }
             catch (error) {
                 report.records_skipped += 1;
                 report.errors.push({ file, line: lineNumber, message: error instanceof Error ? error.message : String(error) });
                 continue;
             }
-            if (!event || (rolloutSessionId && event.session_id !== harnessSessionId("codex", rolloutSessionId))) {
+            if (!imported || (rolloutSessionId && imported.event.session_id !== harnessSessionId("codex", rolloutSessionId))) {
                 report.records_skipped += 1;
                 continue;
             }
-            onRecord({ file, line: lineNumber, event });
+            const delivery = onRecord({ file, line: lineNumber, ...imported });
+            if (delivery) {
+                lines.pause();
+                await delivery;
+                lines.resume();
+            }
         }
     }
     catch (error) {

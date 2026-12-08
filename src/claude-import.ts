@@ -2,17 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 
-import type { NormalizedEvent } from "./events.ts";
-import { mapImportedEvent } from "./import-events.ts";
+import type { LcmLimits } from "./config.ts";
+import { mapImportedEvent, type ImportedEvent, type ImportEventSink } from "./import-events.ts";
 
 export type ClaudeImportError = {
   readonly source: string;
   readonly error: string;
-};
-
-export type ClaudeSessionReadResult = {
-  readonly events: readonly NormalizedEvent[];
-  readonly errors: readonly ClaudeImportError[];
 };
 
 type PendingTool = {
@@ -24,10 +19,14 @@ type RecordContext = {
   readonly file: string;
   readonly lineNumber: number;
   readonly pendingTools: Map<string, PendingTool>;
+  readonly overflowLimits?: LcmLimits;
 };
 
-export async function readClaudeSession(file: string): Promise<ClaudeSessionReadResult> {
-  const events: NormalizedEvent[] = [];
+export async function readClaudeSession(
+  file: string,
+  onEvent: ImportEventSink,
+  overflowLimits?: LcmLimits,
+): Promise<ClaudeImportError[]> {
   const errors: ClaudeImportError[] = [];
   const pendingTools = new Map<string, PendingTool>();
   const input = fs.createReadStream(file, { encoding: "utf8" });
@@ -37,25 +36,35 @@ export async function readClaudeSession(file: string): Promise<ClaudeSessionRead
     for await (const line of lines) {
       lineNumber += 1;
       if (line.trim().length === 0) continue;
+      let events: ImportedEvent[];
       try {
         const value: unknown = JSON.parse(line);
         if (!isRecord(value)) throw new Error("record is not an object");
-        events.push(...recordEvents(value, { file, lineNumber, pendingTools }));
+        events = recordEvents(value, { file, lineNumber, pendingTools, overflowLimits });
       } catch (error) {
         errors.push({ source: file, error: `line ${lineNumber}: ${error instanceof Error ? error.message : String(error)}` });
+        continue;
+      }
+      for (const event of events) {
+        const delivery = onEvent(event);
+        if (delivery) {
+          lines.pause();
+          await delivery;
+          lines.resume();
+        }
       }
     }
   } finally {
     lines.close();
     input.destroy();
   }
-  return { events, errors };
+  return errors;
 }
 
 function recordEvents(
   record: Record<string, unknown>,
   context: RecordContext,
-): NormalizedEvent[] {
+): ImportedEvent[] {
   if (record.isSidechain === true) return [];
   const type = stringValue(record.type);
   const message = isRecord(record.message) ? record.message : undefined;
@@ -69,7 +78,7 @@ function userEvents(
   record: Record<string, unknown>,
   message: Record<string, unknown>,
   context: RecordContext,
-): NormalizedEvent[] {
+): ImportedEvent[] {
   if (record.isMeta === true || stringValue(message.role) !== "user") return [];
   const content = message.content;
   const blocks = Array.isArray(content) ? content.filter(isRecord) : [];
@@ -86,7 +95,7 @@ function userEvents(
       tool_input: pending.input,
       tool_response: block.content,
       is_error: block.is_error === true,
-    }, context.file, `${context.lineNumber}:tool-result:${blockIndex}`, recordTimestamp(record))];
+    }, context.file, `${context.lineNumber}:tool-result:${blockIndex}`, recordTimestamp(record), context.overflowLimits)];
   });
   if (blocks.some((block) => block.type === "tool_result")) return results;
   const prompt = typeof content === "string" ? content.trim() : textBlocks(blocks);
@@ -101,7 +110,7 @@ function assistantEvents(
   record: Record<string, unknown>,
   message: Record<string, unknown>,
   context: RecordContext,
-): NormalizedEvent[] {
+): ImportedEvent[] {
   if (stringValue(message.role) !== "assistant") return [];
   const content = message.content;
   const blocks = Array.isArray(content) ? content.filter(isRecord) : [];

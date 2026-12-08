@@ -18,7 +18,7 @@ const DELEGATION_PARENT_BACKFILL_KEY = "delegation_parent_backfilled_v1";
 const EVENT_METADATA_BACKFILL_KEY = "event_metadata_backfilled_v1";
 const EVENT_LOCATOR_METADATA_BACKFILL_KEY = "event_locator_metadata_backfilled_v1";
 const POST_TOOL_USE_SEARCH_BACKFILL_KEY = "post_tool_use_search_backfilled_v1";
-const RAW_LOG_INDEX_STATE_KEY = "raw_log_index_state_v1";
+const RAW_LOG_INDEX_STATE_KEY = "raw_log_index_state_v2";
 export class DerivedIndexError extends Error {
     constructor(cause) {
         super(cause instanceof Error ? cause.message : String(cause), { cause });
@@ -115,11 +115,14 @@ export function appliedCleanupReport(db, indexPath, inspection) {
     };
 }
 export function writableIndexHealth(db, config, indexError, graphNodeCounts, graphEdgeCounts) {
+    const segmentHealth = segmentStorageHealth(config);
     return {
-        ...segmentStorageHealth(config),
+        ...segmentHealth,
         home: config.home, raw_log_path: config.rawLogPath, index_path: config.indexPath,
         raw_log_exists: fs.existsSync(config.rawLogPath), index_exists: fs.existsSync(config.indexPath),
         index_available: true, ...(indexError ? { index_error: indexError } : {}),
+        index_synchronized: segmentHealth.migration_state !== "pending" && segmentHealth.migration_state !== "error"
+            && isRawLogIndexed(db, config),
         event_count: scalar(db, "SELECT COUNT(*) AS count FROM events"),
         session_count: scalar(db, "SELECT COUNT(*) AS count FROM sessions"),
         graph_node_count: sumCounts(graphNodeCounts), graph_edge_count: sumCounts(graphEdgeCounts),
@@ -139,47 +142,66 @@ export function rawHealth(config, indexError) {
     };
 }
 export function clearDerivedIndex(db) {
-    db.prepare("DELETE FROM summary_node_fts").run();
-    db.prepare("DELETE FROM session_summary_fts").run();
+    db.prepare("DELETE FROM summary_node_fts WHERE rowid IN (SELECT rowid FROM summary_nodes WHERE session_id IN (SELECT session_id FROM sessions WHERE event_count <> 0))").run();
+    db.prepare("DELETE FROM session_summary_fts WHERE rowid IN (SELECT rowid FROM session_summaries WHERE session_id IN (SELECT session_id FROM sessions WHERE event_count <> 0))").run();
     db.prepare("DELETE FROM event_fts").run();
-    db.prepare("DELETE FROM summary_nodes").run();
-    db.prepare("DELETE FROM session_summaries").run();
+    db.prepare("DELETE FROM summary_nodes WHERE session_id IN (SELECT session_id FROM sessions WHERE event_count <> 0)").run();
+    db.prepare("DELETE FROM session_summaries WHERE session_id IN (SELECT session_id FROM sessions WHERE event_count <> 0)").run();
     db.prepare("DELETE FROM file_refs").run();
     db.prepare("DELETE FROM events").run();
-    db.prepare("DELETE FROM sessions").run();
+    db.prepare("DELETE FROM sessions WHERE event_count <> 0").run();
     db.prepare("DELETE FROM index_metadata").run();
 }
-export function knownEventIds(db, rawLogPath, eventIds) {
+export function knownEventIds(db, rawLogPath, eventIds, options = {}) {
     const uniqueIds = Array.from(new Set(eventIds.filter(Boolean)));
     if (uniqueIds.length === 0)
         return new Set();
     if (!db) {
         const wanted = new Set(uniqueIds);
-        return new Set(readRawEvents(rawLogPath).map((event) => event.event_id).filter((eventId) => wanted.has(eventId)));
+        return new Set(readRawEvents(rawLogPath)
+            .filter((event) => wanted.has(event.event_id) && (!options.withoutOverflow || !overflowReferenceFromEvent(event)))
+            .map((event) => event.event_id));
     }
     const known = new Set();
     for (const chunk of chunkArray(uniqueIds, 500)) {
         const placeholders = chunk.map((_, index) => `?${index + 1}`).join(", ");
-        for (const row of db.prepare(`SELECT event_id FROM events WHERE event_id IN (${placeholders})`).all(...chunk)) {
+        const condition = options.withoutOverflow ? " AND overflow_sha256 IS NULL" : "";
+        const rows = db.prepare(`SELECT event_id FROM events WHERE event_id IN (${placeholders})${condition}`).all(...chunk);
+        for (const row of rows) {
             known.add(String(recordValue(row).event_id));
         }
     }
     return known;
 }
-export function indexedEventsById(db) {
-    return new Map(db.prepare(`SELECT event_id, ${STORED_EVENT_JSON_SQL} AS raw_json FROM events`).all().map((row) => {
-        const record = recordValue(row);
-        return [String(record.event_id), String(record.raw_json)];
-    }));
-}
 export function indexedRawLogState(db) {
     const row = recordValue(db.prepare("SELECT value FROM index_metadata WHERE key = ?1").get(RAW_LOG_INDEX_STATE_KEY));
     return typeof row.value === "string" ? row.value : undefined;
 }
-export function indexedActiveLogIsAppendOnly(db, config) {
+export function indexedActiveLogIsAppendOnly(db, current) {
     const parsed = parsedIndexedRawLogState(db);
-    const current = segmentedRawLogState(config);
     return parsed !== undefined && parsed.segmentState === current.segmentState && current.size > parsed.size;
+}
+export function indexedActiveEventsMatch(db, events) {
+    const segmentId = events[0]?.location?.segmentId;
+    if (!segmentId)
+        return false;
+    const eventsById = new Map(events.map((located) => [located.event.event_id, located]));
+    const indexed = db.prepare(`
+    SELECT event_id, segment_id, raw_offset, raw_length, raw_json FROM events WHERE segment_id = ?1 OR segment_id IS NULL
+  `).iterate(segmentId);
+    for (const row of indexed) {
+        const located = typeof row.event_id === "string" ? eventsById.get(row.event_id) : undefined;
+        if (!located || !indexedEventMatches(row, located))
+            return false;
+    }
+    return true;
+}
+export function indexedEventMatches(row, located) {
+    return located.location !== undefined
+        && row.segment_id === located.location.segmentId
+        && row.raw_offset === located.location.offset
+        && row.raw_length === located.location.length
+        && (row.raw_json === "" || row.raw_json === JSON.stringify(located.event));
 }
 function parsedIndexedRawLogState(db) {
     const state = indexedRawLogState(db);
@@ -209,6 +231,10 @@ export function recordRawLogState(db, state) {
     INSERT INTO index_metadata (key, value) VALUES (?1, ?2)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `).run(RAW_LOG_INDEX_STATE_KEY, JSON.stringify(state));
+}
+export function advanceRawLogState(db, before, after) {
+    db.prepare("UPDATE index_metadata SET value = ?1 WHERE key = ?2 AND value = ?3")
+        .run(JSON.stringify(after), RAW_LOG_INDEX_STATE_KEY, JSON.stringify(before));
 }
 export function invalidateRawLogState(db) {
     db.prepare("DELETE FROM index_metadata WHERE key = ?1").run(RAW_LOG_INDEX_STATE_KEY);
@@ -374,7 +400,7 @@ export function clearVerifiedRawJson(db, segmentId, batchSize = 500) {
     let cleared = 0;
     for (;;) {
         const rows = db.prepare(`
-      SELECT rowid, event_id, lcm_raw_json('', segment_id, raw_offset, raw_length) AS located_json
+      SELECT rowid, event_id, raw_json, lcm_raw_json('', segment_id, raw_offset, raw_length) AS located_json
       FROM events
       WHERE segment_id = ?1 AND rowid > ?2 AND raw_json <> ''
       ORDER BY rowid ASC LIMIT ?3
@@ -388,8 +414,10 @@ export function clearVerifiedRawJson(db, segmentId, batchSize = 500) {
                 const rowId = Number(record.rowid);
                 const eventId = String(record.event_id);
                 const event = decodePersistedEvent(String(record.located_json));
-                if (event.event_id === eventId) {
-                    cleared += Number(db.prepare("UPDATE events SET raw_json = '' WHERE rowid = ?1 AND event_id = ?2").run(rowId, eventId).changes);
+                if (event.event_id === eventId && record.raw_json === record.located_json) {
+                    cleared += Number(db.prepare(`
+            UPDATE events SET raw_json = '' WHERE rowid = ?1 AND event_id = ?2 AND raw_json = ?3
+          `).run(rowId, eventId, String(record.raw_json)).changes);
                 }
                 cursor = rowId;
             }

@@ -42,6 +42,14 @@ export function writeManifestAtomic(manifestPath, manifest) {
     fs.renameSync(temporaryPath, manifestPath);
     fsyncDirectory(directory);
 }
+export function nextSegmentId(manifest) {
+    const lastArchivedId = manifest.segments.reduce((maximum, segment) => {
+        const value = /^\d+$/u.test(segment.id) ? Number(segment.id) : 0;
+        return Number.isSafeInteger(value) ? Math.max(maximum, value) : maximum;
+    }, 0);
+    const minimumActiveId = Number(manifest.minimum_active_segment_id ?? 1);
+    return String(Math.max(lastArchivedId + 1, minimumActiveId)).padStart(16, "0");
+}
 export function segmentStoreState(manifest) {
     return sha256(JSON.stringify(manifest));
 }
@@ -69,8 +77,13 @@ function validateManifest(value) {
     if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.segments))
         fail();
     const migration = value.migration === undefined ? undefined : validateMigration(value.migration);
+    const activeId = value.minimum_active_segment_id;
+    if (activeId !== undefined && (typeof activeId !== "string" || !/^\d{16}$/u.test(activeId)
+        || Number(activeId) <= 0 || !Number.isSafeInteger(Number(activeId))))
+        fail();
     return {
         version: 1,
+        ...(activeId === undefined ? {} : { minimum_active_segment_id: activeId }),
         ...(migration === undefined ? {} : { migration }),
         segments: value.segments.map(validateSegment),
     };
@@ -130,7 +143,7 @@ function isRelativePath(value) {
 function fail() {
     throw new Error("Malformed segment manifest.");
 }
-function fsyncDirectory(directory) {
+export function fsyncDirectory(directory) {
     if (process.platform === "win32")
         return;
     const descriptor = fs.openSync(directory, "r");

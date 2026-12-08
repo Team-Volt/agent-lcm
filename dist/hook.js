@@ -13,8 +13,9 @@ export async function runHook(args) {
         throw new Error("Usage: agent-lcm hook <event>");
     const config = loadConfig();
     const rawInput = await readStdinWithLimit(config.limits.maxOverflowInputBytes);
-    const payloadCwd = extractStringField(rawInput, "cwd") ?? process.env.PWD ?? process.cwd();
-    const transcriptPath = hookEvent === "SubagentStop" ? extractStringField(rawInput, "agent_transcript_path") : undefined;
+    const hookInput = parseHookInput(rawInput);
+    const payloadCwd = nonEmptyString(hookInput.cwd) ?? process.env.PWD ?? process.cwd();
+    const transcriptPath = hookEvent === "SubagentStop" ? nonEmptyString(hookInput.agent_transcript_path) : undefined;
     const toolHook = hookEvent === "PreToolUse" || hookEvent === "PostToolUse";
     const repo = toolHook ? {} : resolveGitMetadata(payloadCwd);
     const event = normalizeHookEvent({
@@ -51,6 +52,8 @@ export async function runHook(args) {
     if (transcriptPath && !fs.existsSync(transcriptPath)) {
         process.stderr.write(`agent-lcm: failed to import subagent transcript: no file exists at ${transcriptPath}\n`);
     }
+    if (hookEvent === "Stop" && hookInput.stop_hook_active === true)
+        return;
     const output = postCompactRecoveryOutput({
         home: config.home,
         hookEvent: event.hook_event,
@@ -64,7 +67,7 @@ export async function runCapture(args) {
     const { harness, nativeEvent } = captureArguments(args);
     const config = loadConfig();
     const rawInput = await readStdinWithLimit(config.limits.maxOverflowInputBytes);
-    const payloadCwd = extractStringField(rawInput, "cwd") ?? process.env.PWD ?? process.cwd();
+    const payloadCwd = nonEmptyString(parseHookInput(rawInput).cwd) ?? process.env.PWD ?? process.cwd();
     const isToolEvent = nativeEvent === "PostToolUse" || nativeEvent === "postToolUse";
     const repo = isToolEvent ? {} : resolveGitMetadata(payloadCwd);
     let event = mapHarnessEvent(harness, nativeEvent, rawInput, { env: process.env, repo });
@@ -220,13 +223,15 @@ async function readStdinWithLimit(limit = DEFAULT_LIMITS.maxOverflowInputBytes) 
     }
     return Buffer.concat(chunks, bytes).toString("utf8");
 }
-function extractStringField(rawInput, key) {
+function parseHookInput(rawInput) {
     try {
-        const payload = JSON.parse(rawInput);
-        const value = payload[key];
-        return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+        const input = JSON.parse(rawInput);
+        return isRecord(input) ? input : {};
     }
     catch {
-        return undefined;
+        return {};
     }
+}
+function nonEmptyString(value) {
+    return typeof value === "string" ? value.trim() || undefined : undefined;
 }

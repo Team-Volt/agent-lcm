@@ -9,6 +9,7 @@ import { drainInbox } from "./inbox.js";
 import { callTool } from "./mcp-tools.js";
 import { maintenanceNeeded, runMaintenanceOnce } from "./maintenance.js";
 import { hasCode, ipcAddress, prepareIpcAddress, readOrCreateToken, sendDaemonRequest, tokenMatches } from "./ipc.js";
+import { prepareEventOverflow } from "./overflow.js";
 import { initializeIndex } from "./storage-persistence.js";
 import { registerStoredEventReader } from "./stored-event.js";
 import { createStorage } from "./storage.js";
@@ -254,6 +255,12 @@ function ingestImportedEvents(config, storage, params) {
     if (!rebuildSessions && params.rebuildSessions !== undefined)
         throw new Error("invalid daemon ingest sessions");
     const writer = writableStorage(config, storage);
+    if (params.checkOverflowEventIds !== undefined) {
+        const ids = stringSet(params.checkOverflowEventIds);
+        if (!ids || events.length || rebuildSessions)
+            throw new Error("invalid daemon ingest overflow check");
+        return { legacyEventIds: [...writer.eventIdsWithoutOverflow([...ids])] };
+    }
     const result = writer.ingestMany(events, { rebuildSummaries: false });
     return {
         ...result,
@@ -330,8 +337,40 @@ async function ingestInboxEvents(config, storage, events, enqueue) {
         return typeof value === "string" && value.trim().length > 0 ? [value.trim()] : [];
     }));
     const imported = [];
+    const touchedSessions = new Set();
+    let overflowBytes = 0;
+    const flush = async () => {
+        if (imported.length === 0)
+            return;
+        await new Promise((resolve) => setImmediate(resolve));
+        const batch = imported.splice(0);
+        overflowBytes = 0;
+        await enqueue(() => {
+            const writer = writableStorage(config, storage);
+            const legacyIds = writer.eventIdsWithoutOverflow(batch.flatMap(({ event, overflow }) => overflow === undefined ? [] : [event.event_id]));
+            const eventsToIngest = batch.map(({ event, overflow }) => {
+                if (overflow === undefined || legacyIds.has(event.event_id))
+                    return event;
+                const prepared = prepareEventOverflow(config, event, overflow);
+                prepared.publish();
+                return prepared.event;
+            });
+            writer.ingestMany(eventsToIngest, { rebuildSummaries: false });
+        });
+    };
     for (const transcriptPath of transcriptPaths) {
-        const parsed = await readCodexSessions(transcriptPath, ({ event }) => imported.push(event));
+        const parsed = await readCodexSessions(transcriptPath, ({ event, overflow }) => {
+            const bytes = overflow === undefined ? 0 : Buffer.byteLength(overflow, "utf8");
+            const add = () => {
+                imported.push({ event, overflow });
+                overflowBytes += bytes;
+                touchedSessions.add(event.session_id);
+            };
+            if (imported.length >= IMPORT_BATCH_SIZE || overflowBytes + bytes > config.limits.maxOverflowInputBytes) {
+                return flush().then(add);
+            }
+            add();
+        }, config.limits);
         for (const error of parsed.errors) {
             process.stderr.write(`agent-lcm: failed to import subagent transcript: ${error.message}\n`);
         }
@@ -339,12 +378,7 @@ async function ingestInboxEvents(config, storage, events, enqueue) {
         if (readError)
             throw new Error(`failed to import subagent transcript: ${readError.message}`);
     }
-    const touchedSessions = new Set(imported.map((event) => event.session_id));
-    for (let index = 0; index < imported.length; index += IMPORT_BATCH_SIZE) {
-        await new Promise((resolve) => setImmediate(resolve));
-        const batch = imported.slice(index, index + IMPORT_BATCH_SIZE);
-        await enqueue(() => writableStorage(config, storage).ingestMany(batch, { rebuildSummaries: false }));
-    }
+    await flush();
     if (touchedSessions.size > 0) {
         await enqueue(() => writableStorage(config, storage).rebuildSessionMemorySummaries(touchedSessions));
     }

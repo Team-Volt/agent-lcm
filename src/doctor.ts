@@ -51,18 +51,30 @@ export function buildDoctorReport(args: {
     check(
       "storage-index",
       "Storage index",
-      args.health.index_available,
+      args.health.index_available && !args.health.index_error,
       `SQLite index is available at ${args.health.index_path}.`,
-      args.health.index_error ? `SQLite index is unavailable: ${args.health.index_error}` : `SQLite index is unavailable at ${args.health.index_path}.`,
+      args.health.index_error ? `SQLite index reported an error: ${args.health.index_error}` : `SQLite index is unavailable at ${args.health.index_path}.`,
       "Run `agent-lcm health --json`; if the index is corrupt, move it aside and re-import or let hooks rebuild it.",
       args.health.index_error ? "fail" : "warn",
     ),
+    ...(args.health.index_available ? [check(
+      "index-freshness",
+      "Index freshness",
+      args.health.index_synchronized === true,
+      "The SQLite index is synchronized with the raw event log.",
+      "Synchronization with the raw event log could not be confirmed. Recall may be incomplete.",
+      args.health.index_synchronized === undefined
+        ? "Run `agent-lcm daemon restart`, then run doctor again."
+        : "Let a capture hook run to replay the raw log, then run doctor again.",
+    )] : []),
     check(
       "event-capture",
       "Event capture",
       args.health.event_count > 0,
-      `${args.health.event_count} events are indexed.`,
-      "No LCM events are indexed yet.",
+      args.health.index_available
+        ? `${args.health.event_count} events are indexed.`
+        : `${args.health.event_count} events are present in the raw log.`,
+      args.health.index_available ? "No LCM events are indexed yet." : "No events are present in the raw log.",
       "Start a new harness session after installing hooks, or run `agent-lcm import --all` to backfill existing sessions.",
     ),
     check(
